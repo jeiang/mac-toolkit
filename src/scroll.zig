@@ -7,6 +7,8 @@
 //! The tap turns every wheel event around, so it assumes System Settings keeps
 //! Natural Scrolling on for the trackpad: with it off the wheel arrives
 //! already classic, and turning it around would make the mouse natural.
+//! Scroll Reverser reads `NSEvent.isDirectionInvertedFromDevice` to tell; that
+//! is an AppKit property and not a `CGEventField`, so the tap cannot.
 //!
 //! A tap that changes events needs the Accessibility permission; without it
 //! `CGEventTapCreate` returns null and no event is ever seen, so nothing is

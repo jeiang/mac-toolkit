@@ -10,9 +10,10 @@ macOS is the only target: all three utilities are macOS's.
 
 ## Environment
 
-Run every command inside the flake devshell: `nix develop -c <command>`. The
-shell hook unsets `NIX_CFLAGS_COMPILE` and `NIX_LDFLAGS`; with them set, Zig
-searches only Nix paths. `build.zig` adds the SDK's framework and library paths
+Every command needs the flake devshell: pi's `run` is already inside it;
+elsewhere `nix develop -c <command>`. The shell hook unsets
+`NIX_CFLAGS_COMPILE` and `NIX_LDFLAGS`; with them set, Zig searches only Nix
+paths. `build.zig` adds the SDK's framework and library paths
 itself for the same reason. The `.envrc` loads the shell with nix-direnv.
 
 | Task | Command |
@@ -47,45 +48,12 @@ duck write, and starts the event tap once macOS allows it. Nothing runs during
 it that could block, and nothing is written off the main thread, so the Core
 Audio calls, the tap and the tray never race.
 
-### The duck exemption
+`src/duck.zig` and `src/scroll.zig` open with what each undocumented macOS
+interface does and why. Read the header before changing the file, and keep it
+true in the same commit.
 
-`duck.zig` sets `'nodk'` to 1 on the output scope of the default output
-device: one UInt32, which exempts the device from Call Guard's ducking. Once
-per device it also calls `AudioDeviceDuck(device, 1.0, nil, 0.5)`, Chromium's
-`UndoDucking`, to undo a duck that landed before the exemption (calling it
-repeatedly ticks audibly).
-
-Do not write the `duck` property. It is 16 bytes on the output scope and reads
-all zeros, but on macOS 27 writing it — `[1,0,0,0]` as other un-ducking tools
-do, or sixteen zeros — silences every app for as long as the writer lives.
-`'nodk'` writes are device state and outlive the process, so the switch going
-off, the app quitting and a launch with the setting off each clear it — every
-pass of a launch that starts with the switch off clears any exemption a crash
-left behind. Clearing it takes effect from macOS's next call: it re-ducks on
-its own schedule and never reveals the level it used, so an unducked call in
-progress stays unducked.
-
-### The event tap
-
-`scroll.zig` taps `kCGSessionEventTap` with `kCGTailAppendEventTap` and
-reverses only events whose `kCGScrollWheelEventIsContinuous` is zero: a wheel's
-line-based events, never a trackpad's pixel-based ones. The session tap is the
-level Scroll Reverser uses, and the one where the deltas are what apps will
-read: macOS has applied the direction System Settings chose by then, and no
-directional stage follows. macOS recomputes the pixel and fixed-point deltas
-from the line delta whenever it is set, so all three are written after it, each
-reversed from the value the event arrived with. The HID event under the CGEvent
-is reversed too, because Chromium scrolls from it; `CGEventCopyIOHIDEvent` is a
-Core Graphics SPI.
-
-The reversal assumes System Settings keeps Natural Scrolling on: with it off,
-a wheel already arrives classic. Scroll Reverser checks
-`NSEvent.isDirectionInvertedFromDevice`, which is an AppKit property and not a
-`CGEventField`; this does not.
-
-The tap needs the Accessibility permission. Without it `CGEventTapCreate`
-returns null, and the menu's tooltip says so; nothing is left reversed because
-no event was ever changed.
+Never write Core Audio's `duck` property: on macOS 27 any write, zeros included,
+silences every app while the writer lives.
 
 ## Code rules (Tiger Style)
 
