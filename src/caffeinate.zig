@@ -76,10 +76,10 @@ const duration_name_bytes_max = name_bytes_max: {
 };
 
 pub const Settings = struct {
-    flags: std.EnumSet(Flag) = .initMany(&.{ .display, .idle }),
+    flags: std.EnumSet(Flag) = .initMany(&.{.idle}),
     duration: Duration = .forever,
 
-    /// The flags' letters, a slash, and the duration's name: "di/forever".
+    /// The flags' letters, a slash, and the duration's name: "i/forever".
     pub const text_bytes_max = flag_count + 1 + duration_name_bytes_max;
 
     /// The text kept between launches.
@@ -170,7 +170,7 @@ fn expect_argv(expected: []const []const u8, settings: Settings) !void {
 }
 
 test "the command names every chosen flag, the duration only when set, and the app's pid" {
-    try expect_argv(&.{ program, "-d", "-i", "-w", "4242" }, .{});
+    try expect_argv(&.{ program, "-i", "-w", "4242" }, .{});
     try expect_argv(&.{ program, "-w", "4242" }, .{ .flags = .empty });
     try expect_argv(
         &.{ program, "-d", "-i", "-m", "-s", "-u", "-t", "28800", "-w", "4242" },
@@ -180,7 +180,7 @@ test "the command names every chosen flag, the duration only when set, and the a
 
 test "kept settings read back as written, and anything else reads as nothing" {
     var buffer: [Settings.text_bytes_max]u8 = undefined;
-    try testing.expectEqualStrings("di/forever", Settings.encode(.{}, &buffer));
+    try testing.expectEqualStrings("i/forever", Settings.encode(.{}, &buffer));
     const all: Settings = .{ .flags = .full, .duration = .minutes_15 };
     const text = all.encode(&buffer);
     try testing.expectEqualStrings("dimsu/minutes_15", text);

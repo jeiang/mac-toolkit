@@ -2,7 +2,8 @@
 //!
 //!   zig build run    build and open it
 //!   zig build app    zig-out/mac-toolkit.app, for /Applications
-//!   zig build test   the caffeinate command line, the kept settings, the audio copy
+//!   zig build test   the caffeinate command line, the kept settings, the audio copy,
+//!                    the photo log
 //!   zig build icon   redraws macos/icon.png and macos/AppIcon.icns (macOS host)
 const std = @import("std");
 
@@ -48,13 +49,14 @@ pub fn build(b: *std.Build) void {
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
 }
 
-/// Core Audio's process taps and the event tap's Core Graphics calls. With
-/// `NIX_CFLAGS_COMPILE` set (the flake devshell does), Zig searches only the
-/// Nix paths and finds none of the SDK's frameworks.
+/// Core Audio's process taps, the event tap's Core Graphics calls and
+/// Notification Center. With `NIX_CFLAGS_COMPILE` set (the flake devshell does),
+/// Zig searches only the Nix paths and finds none of the SDK's frameworks.
 fn add_frameworks(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     if (target.result.os.tag != .macos) return;
     module.linkFramework("CoreAudio", .{});
     module.linkFramework("ApplicationServices", .{});
+    module.linkFramework("UserNotifications", .{});
     // IOHIDEventSetFloatValue: the scroll under the CGEvent, for Chromium.
     module.linkFramework("IOKit", .{});
     const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse return;

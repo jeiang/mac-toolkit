@@ -2,24 +2,30 @@
 //! Keep Awake runs `/usr/bin/caffeinate` with the flags and duration chosen in
 //! its submenu; Keep Media Loud plays other apps' audio around the ducking a
 //! call asks for; Natural Scrolling reverses a mouse wheel and leaves the
-//! trackpad with the direction System Settings chose.
+//! trackpad with the direction System Settings chose. In a call, a notification
+//! says when FaceTime's photos stop arriving.
 //!
-//! Nothing here polls: caffeinate's end and a changed permission are events.
+//! Nothing here polls: caffeinate's end, a call and a changed permission are
+//! events.
 const std = @import("std");
 const assert = std.debug.assert;
 const nanoui = @import("nanoui");
 const caffeinate = @import("caffeinate.zig");
 const duck = @import("duck.zig");
+const photos = @import("photos.zig");
 const scroll = @import("scroll.zig");
 const Keeper = @import("keeper.zig").Keeper;
+const Notifier = @import("notify.zig").Notifier;
 
 pub const app_name = "mac-toolkit";
 
 const MenuItem = nanoui.menu.MenuItem;
 const Item = nanoui.menu.Item;
 
-/// SF Symbols: the toolkit's sliders in the menu bar, whatever the state.
+/// SF Symbols: the toolkit's sliders in the menu bar, or a cup while caffeinate
+/// runs.
 const symbol = "slider.horizontal.3";
+const symbol_awake = "cup.and.saucer.fill";
 const awake_id = "awake";
 const duck_id = "duck";
 const scroll_id = "scroll";
@@ -37,6 +43,8 @@ pub const Menu = struct {
     /// Keep Media Loud, on until turned off.
     ducking: bool = true,
     router: duck.Router = undefined,
+    watcher: photos.Watcher = undefined,
+    notifier: Notifier = undefined,
     reverser: scroll.Reverser = .{},
     /// caffeinate would not start, until it starts or is turned off.
     awake_failed: bool = false,
@@ -93,8 +101,11 @@ pub const Menu = struct {
             .separator,
             .{ .label = "Quit " ++ app_name, .accelerator = "Cmd+Q", .role = .quit },
         };
-        menu.router = .init(menu, media_changed);
+        menu.router = .init(menu, router_changed);
+        menu.watcher = .{ .io = menu.app.io, .changed = photos_changed, .changed_context = menu };
+        menu.notifier = .{ .changed = notifier_changed, .changed_context = menu };
         menu.tray = try menu.app.newTray(.{ .symbol = symbol, .menu = &items });
+        menu.notifier.start();
         if (menu.ducking) menu.router.turn(true);
         scroll.watch_permissions(menu, permission_changed);
         menu.start_allowed_tap();
@@ -103,10 +114,11 @@ pub const Menu = struct {
         if (menu.reverser.enabled and !menu.reverser.running()) scroll.prompt();
     }
 
-    /// Ends what the menu started: caffeinate and the tap. A route ends with the
-    /// process.
+    /// Ends what the menu started: caffeinate, the photos' log and the tap. A route
+    /// ends with the process.
     pub fn stop(menu: *Menu) void {
         if (menu.keeper.running()) menu.keeper.stop();
+        menu.watcher.follow(false);
         if (menu.reverser.running()) menu.reverser.stop();
     }
 
@@ -180,11 +192,12 @@ pub const Menu = struct {
         menu.show_awake();
     }
 
-    /// The Keep Awake check and the tooltip, as caffeinate now is.
+    /// The Keep Awake check, the icon and the tooltip, as caffeinate now is.
     fn show_awake(menu: *Menu) void {
         const on = menu.keeper.running();
         assert(!(on and menu.awake_failed));
         if (menu.tray.?.menuItem(awake_id)) |item| item.setChecked(on);
+        menu.tray.?.setSymbol(if (on) symbol_awake else symbol);
         menu.show_tooltip();
     }
 
@@ -209,10 +222,18 @@ pub const Menu = struct {
             "awake"
         else
             "asleep";
+        const arrivals: []const u8 = switch (menu.watcher.state) {
+            .stopped => " · photos not arriving",
+            .unwatched => " · photos unwatched",
+            .fine => if (menu.notifier.refused.load(.acquire))
+                " · photo alarm needs Notifications"
+            else
+                "",
+        };
         const text = std.mem.print(
             &menu.tooltip_buffer,
-            "{s} · media {s} · {s}",
-            .{ awake, media, pointer },
+            "{s} · media {s} · {s}{s}",
+            .{ awake, media, pointer, arrivals },
         ) catch "mac-toolkit";
         menu.tray.?.setTooltip(text);
     }
@@ -247,7 +268,24 @@ fn keep_flag(kv: nanoui.kv.Store, key: []const u8, value: bool) void {
     };
 }
 
-fn media_changed(context: ?*anyopaque) callconv(.c) void {
+fn router_changed(context: ?*anyopaque) callconv(.c) void {
+    const menu: *Menu = @ptrCast(@alignCast(context.?));
+    const calling = menu.router.calling.load(.acquire);
+    if (calling and !menu.watcher.calling) menu.notifier.ask();
+    menu.watcher.follow(calling);
+    menu.show_tooltip();
+}
+
+fn photos_changed(context: ?*anyopaque) callconv(.c) void {
+    const menu: *Menu = @ptrCast(@alignCast(context.?));
+    if (menu.watcher.state == .stopped) menu.notifier.post(
+        "FaceTime photos have stopped arriving",
+        "The last one was taken but never reached this Mac. Hang up and call again.",
+    );
+    menu.show_tooltip();
+}
+
+fn notifier_changed(context: ?*anyopaque) callconv(.c) void {
     const menu: *Menu = @ptrCast(@alignCast(context.?));
     menu.show_tooltip();
 }

@@ -7,14 +7,16 @@ Three small macOS utilities behind one menu bar icon, in Zig on
 
 The icon's menu has:
 
-- **Keep Awake**: starts or stops `/usr/bin/caffeinate`.
+- **Keep Awake**: starts or stops `/usr/bin/caffeinate`. The icon is a cup
+  while it runs.
   **Keep Awake Options** holds the assertion flags (`-d` display sleep, `-i`
   idle sleep, `-m` disk idle sleep, `-s` system sleep on AC power, `-u` user
-  active; with none checked caffeinate prevents idle sleep, as `-i` does, and
-  `-d` and `-i` start checked) and the duration (`-t`: indefinitely, or 15
-  minutes to 8 hours). A change while caffeinate runs restarts it. caffeinate
-  always gets `-w <pid>`, so it ends with the app. The flags and the duration
-  are kept between launches; caffeinate starts only from the menu.
+  active; with none checked caffeinate prevents idle sleep, as `-i` does) and
+  the duration (`-t`: indefinitely, or 15 minutes to 8 hours). Only `-i` starts
+  checked: the Mac stays awake and the screen still sleeps. A change while
+  caffeinate runs restarts it. caffeinate always gets `-w <pid>`, so it ends
+  with the app. The flags and the duration are kept between launches;
+  caffeinate starts only from the menu.
 - **Keep Media Loud**: holds media at the volume you set while macOS ducks it
   for a call. The duck turns down every app on the call's output device but the
   call itself, and an app can lift it only for itself. So while a call runs and
@@ -29,8 +31,17 @@ The icon's menu has:
   tap that reverses discrete wheel events and leaves the trackpad's continuous
   ones alone, so System Settings' one direction still applies to each.
 
+The **photo alarm** has no switch. In a long FaceTime call the Live Photos you
+take can stop arriving: the other phone takes the photo and says so, the file
+never comes, and only a new call brings them back. When a file is 30 seconds
+late, a notification says to hang up and call again, and the alarm rests until
+the next call (a call that changes its audio device can count as one). It runs
+while Keep Media Loud is on, which is what notices a call.
+
 The tooltip says what all three are doing: `awake · media loud · mouse
-reversed`, or `asleep · media ducks · mouse needs Accessibility`.
+reversed`, or `asleep · media ducks · mouse needs Accessibility`. It ends with
+`photos not arriving` after the alarm, and `photos unwatched` when macOS's log
+cannot be read in a call.
 
 ## Permissions
 
@@ -45,6 +56,11 @@ Security → Screen & System Audio Recording), also once per build: taking other
 apps' audio counts as recording it. Nothing is saved or sent. macOS shows its
 recording indicator while audio is routed. Without the grant nothing is tapped
 or muted, media ducks, and the tooltip says so. Keep Awake needs no permissions.
+
+The photo alarm needs **Notifications**, which macOS asks for at the first
+launch. The tooltip says when they are off, as of the launch or the last call's
+start. In a call the alarm reads from macOS's log what FaceTime writes when a
+photo is taken and when its file comes. No name and no picture is in it.
 
 ## Limits
 
@@ -61,8 +77,10 @@ or muted, media ducks, and the tooltip says so. Keep Awake needs no permissions.
   headsets and audio interfaces are: macOS would ask for the microphone before
   it let the app play there. The tooltip then says `media ducks on this device`.
   A Bluetooth headset's microphone is a device of its own to macOS.
-- The duck exemption (`'nodk'`) and the calls that read and ask for the System
-  Audio Recording grant are undocumented.
+- The photo alarm covers the photos you take, not the ones taken of you.
+- The duck exemption (`'nodk'`), the calls that read and ask for the System
+  Audio Recording grant, and the words FaceTime logs are undocumented. If a macOS
+  update changes those words, the photo alarm stays silent.
 - macOS 14.2 or newer, as process taps are. No microphone access, no kernel
   extension, no virtual audio device.
 
@@ -79,7 +97,8 @@ With Nix: `nix build`, then `result/Applications/mac-toolkit.app`.
 nix develop -c zig build run    # from the menu bar, until you quit it
 nix develop -c zig build app    # zig-out/mac-toolkit.app
 nix develop -c zig build test   # the caffeinate command line, the kept settings,
-                                # the audio copy, and a reversed wheel event
+                                # the audio copy, the photo log, and a reversed
+                                # wheel event
 nix develop -c zig build icon   # redraws macos/icon.png and macos/AppIcon.icns
 nix build                       # result/Applications/mac-toolkit.app
 ```

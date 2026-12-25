@@ -6,6 +6,13 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 
 ## [Unreleased]
 
+### Added
+
+- A photo alarm: when a Live Photo taken in a FaceTime call has not arrived
+  after 30 seconds, a notification says to hang up and call again, which is what
+  brings them back. It runs while **Keep Media Loud** is on, and needs the
+  Notifications permission, which macOS asks for at the first launch.
+
 ### Fixed
 
 - **Keep Media Loud** reaches other apps. The `'nodk'` exemption covers only the
@@ -20,6 +27,9 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
   asks for once per build.
 - Nothing wakes the app on a timer: Core Audio's events, caffeinate's end and a
   new Accessibility grant replace the pass that ran twice a second.
+- **Keep Awake** lets the screen sleep unless **Prevent Display Sleep** is
+  checked: only `-i` starts checked. Options already chosen are kept.
+- The menu bar icon is a cup while **Keep Awake** is on.
 
 ## [0.1.1] - 2026-11-26
 

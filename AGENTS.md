@@ -4,7 +4,8 @@ mac-toolkit is a macOS menu bar app in Zig 0.17.1 with three utilities behind
 one icon: Keep Awake starts and stops `/usr/bin/caffeinate`, Keep Media Loud
 plays other apps' audio around the duck a call puts on it, and Natural
 Scrolling reverses a mouse wheel while the trackpad keeps the system's
-direction. It draws nothing itself: the menu is
+direction. In a call it also notices that FaceTime's Live Photos have stopped
+arriving. It draws nothing itself: the menu is
 [nanoui](https://github.com/justrach/nanoui)'s tray, pinned in `build.zig.zon`.
 macOS is the only target: all three utilities are macOS's.
 
@@ -38,20 +39,22 @@ A change to `macos/icon.png` or `macos/AppIcon.icns` must be `git add`ed before
 | `src/caffeinate.zig` | Flags, durations, the argument vector and the kept settings, with tests |
 | `src/keeper.zig` | The caffeinate process: spawn, stop, and reap when it ends on its own |
 | `src/duck.zig` | The router: finds a call, taps what else plays on its device, and plays that back unducked |
+| `src/photos.zig` | The photo alarm: reads macOS's log in a call, and matches photos taken to files arrived |
+| `src/notify.zig` | Notification Center: the permission and the post |
 | `src/scroll.zig` | The event tap: which events are a wheel, and how their deltas reverse |
 | `macos/Info.plist` | The bundle's plist; `LSUIElement` keeps it out of the Dock |
 | `tools/icon.zig` | Draws the app icon from signed distances; `sips` and `iconutil` make the `.icns` |
 
-Nothing polls: caffeinate's end, a changed permission and an audio device's
-start or stop are all events. Nothing on the main thread may block, because
-every scroll waits there for the event tap. So the router works on a serial
-queue of its own, since a Core Audio call can take tens of milliseconds or hang
-with coreaudiod: only its `turn` and `state` are the main thread's, and `copy`
-is the audio thread's.
+Nothing polls: caffeinate's end, a changed permission, a line in the log and an
+audio device's start or stop are all events. Nothing on the main thread may
+block, because every scroll waits there for the event tap. So the router works
+on a serial queue of its own, since a Core Audio call can take tens of
+milliseconds or hang with coreaudiod: only its `turn`, `state` and `calling` are
+the main thread's, and `copy` is the audio thread's.
 
-`src/duck.zig` and `src/scroll.zig` open with what each undocumented macOS
-interface does and why. Read the header before changing the file, and keep it
-true in the same commit.
+`src/duck.zig`, `src/photos.zig` and `src/scroll.zig` open with what each
+undocumented macOS interface does and why. Read the header before changing the
+file, and keep it true in the same commit.
 
 Never write Core Audio's `duck` property: on macOS 27 any write, zeros included,
 silences every app while the writer lives.
