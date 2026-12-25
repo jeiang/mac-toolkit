@@ -18,8 +18,8 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 
 - **Keep Media Loud** needs the System Audio Recording permission, which macOS
   asks for once per build.
-- **Keep Media Loud** waits for Core Audio's events instead of waking the app
-  twice a second.
+- Nothing wakes the app on a timer: Core Audio's events, caffeinate's end and a
+  new Accessibility grant replace the pass that ran twice a second.
 
 ## [0.1.1] - 2026-11-26
 

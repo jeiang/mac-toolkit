@@ -14,8 +14,13 @@
 //! `CGEventTapCreate` returns null and no event is ever seen, so nothing is
 //! left reversed. A mouse that scrolls smoothly, as Apple's and Logitech's do,
 //! sends pixel-based events, which this leaves alone with the trackpad.
+//!
+//! macOS posts `com.apple.tcc.access.changed`, an undocumented Darwin
+//! notification, when it changes a permission of any app's. That is how a new
+//! grant is seen without asking for it over and over.
 const std = @import("std");
 const assert = std.debug.assert;
+const objc = @import("nanoui").objc;
 
 /// `kCGEventScrollWheel`, and the two types a tap reports instead of an event
 /// when macOS has turned it off: it was too slow, or the user asked.
@@ -139,6 +144,28 @@ pub fn prompt() void {
     ) orelse return;
     _ = core_graphics.AXIsProcessTrustedWithOptions(dictionary);
     core_foundation.CFRelease(dictionary);
+}
+
+const PermissionBlock = objc.Block(anyopaque, &.{c_int});
+
+extern "c" fn notify_register_dispatch(
+    name: [*:0]const u8,
+    token: *c_int,
+    queue: objc.dispatch_queue_t,
+    block: *const PermissionBlock,
+) u32;
+
+/// Calls `changed` on the main thread, from now on, when a permission of any
+/// app's has changed: `trusted` may have a new answer.
+pub fn watch_permissions(
+    context: *anyopaque,
+    comptime changed: fn (context: *anyopaque, token: c_int) void,
+) void {
+    const block: PermissionBlock = .init(context, changed);
+    var token: c_int = undefined;
+    const queue = objc.mainQueue();
+    const status = notify_register_dispatch("com.apple.tcc.access.changed", &token, queue, &block);
+    if (status != 0) std.log.warn("a new Accessibility grant goes unseen: {d}", .{status});
 }
 
 /// The tap, and whether it reverses the wheel. Kept between launches.
