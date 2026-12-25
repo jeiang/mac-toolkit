@@ -6,6 +6,21 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Keep Media Loud** reaches other apps. The `'nodk'` exemption covers only the
+  process that sets it, so the switch had no effect on anything else. While a
+  call runs and something else plays, the app now takes the other apps' audio
+  from before the duck with a Core Audio process tap and plays it to the same
+  device itself, exempt.
+
+### Changed
+
+- **Keep Media Loud** needs the System Audio Recording permission, which macOS
+  asks for once per build.
+- **Keep Media Loud** waits for Core Audio's events instead of waking the app
+  twice a second.
+
 ## [0.1.1] - 2026-11-26
 
 ### Fixed

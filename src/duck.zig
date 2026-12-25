@@ -1,102 +1,110 @@
-//! macOS's Call Guard ducks the default output device while a call runs, and
-//! `'nodk'`, an undocumented property that every output device carries, opts
-//! that device out of it. This sets the exemption and, once per device, ramps
-//! the level back up in case the call ducked before the exemption was on.
+//! A call's voice processor ducks the device it plays to: coreaudiod turns down
+//! every client of that device but the call's own. `'nodk'`, an undocumented
+//! device property, opts a client out, and only the process that sets it, so
+//! nothing set here changes another app's level.
 //!
-//! `AudioDeviceDuck(device, 1.0, nil, 0.5)` is Chromium's `UndoDucking`: the
-//! level is the linear gain to restore, ramped over half a second, and calling
-//! it over and over ticks audibly, so it is called once.
+//! Playing the other apps' audio from this process does. During a call a
+//! process tap takes what they send to the device, from before the duck, and
+//! mutes it there; an IOProc copies it to the same device from here, a client
+//! that has opted out. The call's own processes stay out of the tap: they are
+//! not ducked. One tap bound to the device covers every app and has the
+//! device's format and clock, so nothing is mixed, resampled or scaled.
 //!
-//! The exemption is device state, not this process's: it outlives a crash, so
-//! the switch going off and the app quitting both put the device back to
-//! ducking, and the first pass of a launch does too if the setting is off.
+//! Nothing polls. Every device says when a client starts on it and when its
+//! last one stops (`gone`), and only then are the processes looked at. Their
+//! device lists (`pdv#`) say who has a microphone open; `piri` and `piro` say
+//! so too, but coreaudiod works for over a millisecond on each answer.
+//!
+//! The aggregate device leaves out `tapautostart`, which holds IO until an app
+//! plays: coreaudiod deadlocked, for every app, when a device changed its
+//! sample rate under two routes that waited like that.
+//!
+//! A device that is a microphone too, as some USB headsets are, gets no route.
+//! macOS asks for the microphone as soon as an aggregate device with one gets
+//! an IOProc, whether or not that reads it, and this app is not to have it.
+//!
+//! Core Audio can hold its caller for tens of milliseconds, and for good if
+//! coreaudiod hangs, so all of this runs on a queue of its own: the wheel's tap
+//! is on the main thread.
 const std = @import("std");
 const assert = std.debug.assert;
+const objc = @import("nanoui").objc;
 
-/// A Core Audio object: a device, or the system object that owns the default
-/// output device.
-pub const Device = u32;
+/// A Core Audio object: the system, a device, a process or a tap.
+const Object = u32;
+const object_unknown: Object = 0;
+const object_system: Object = 1;
 
-pub const Object = struct {
-    pub const system: Device = 1;
-    pub const unknown: Device = 0;
-};
+/// A look at the processes follows a device's event by this long, so that a
+/// call's burst of them costs one, and repeats while things settle. A call
+/// closes its microphone before its duck has ramped back up, which FaceTime
+/// takes two seconds over: the looks outlast that, and the route with them.
+const look_ms = 300;
+const looks_max = 10;
 
-/// Four ASCII bytes as Core Audio reads them: big-endian, so "nodk" is
-/// 0x6e6f646b.
-pub fn fourcc(text: *const [4]u8) u32 {
-    return @as(u32, text[0]) << 24 |
-        @as(u32, text[1]) << 16 |
-        @as(u32, text[2]) << 8 |
-        @as(u32, text[3]);
-}
-
-const scope_global = fourcc("glob");
-const scope_output = fourcc("outp");
-const selector_default_output = fourcc("dOut");
-/// The Call Guard exemption, as SoundU names it.
-pub const selector_no_duck = fourcc("nodk");
-
-/// A device's first, or only, channel group.
-pub const element_main: u32 = 0;
-
-/// A Core Audio property address.
-pub const Address = extern struct {
-    selector: u32,
-    scope: u32,
-    element: u32,
-
-    /// `'nodk'` is an output-scope property; the global scope has none.
-    pub fn no_duck() Address {
-        return .{ .selector = selector_no_duck, .scope = scope_output, .element = element_main };
-    }
-
-    /// The address of the system object's name for the default output device.
-    pub fn default_output() Address {
-        return .{ .selector = selector_default_output, .scope = scope_global, .element = element_main };
-    }
-};
-
-/// The exemption's payload: one UInt32, 1 to leave the device unducked for the
-/// length of a call, 0 to let macOS duck it again.
-pub const exempt: u32 = 1;
-pub const ducking: u32 = 0;
-const payload_bytes = @sizeOf(u32);
-
-/// The level a device is restored to, and how long the ramp takes. Unity is
-/// no attenuation; Chromium unducks with the same two values.
-const unity: f32 = 1.0;
-const ramp_seconds: f32 = 0.5;
-
-pub const Outcome = union(enum) {
-    /// The device is exempt from ducking.
-    held,
-    /// macOS has no default output device: nothing is playing.
-    no_device,
-    /// The device has no exemption property.
-    no_property,
-    /// The property exists but macOS will not let it be set.
-    read_only,
-    /// Core Audio refused a call; `status` is its OSStatus.
-    failed: i32,
-};
+const devices_max = 64;
+const processes_max = 512;
+const callers_max = 16;
 
 /// `noErr`.
 const success: i32 = 0;
 
-/// Core Audio's C entry points, as CoreAudio.framework and its SPI declare
-/// them.
-const core_audio = struct {
-    const boolean = u8;
+/// A Core Audio property address.
+const Address = extern struct {
+    selector: u32,
+    scope: u32,
+    /// The main one.
+    element: u32 = 0,
 
-    extern "c" fn AudioObjectHasProperty(object: Device, address: *const Address) boolean;
-    extern "c" fn AudioObjectIsPropertySettable(
-        object: Device,
-        address: *const Address,
-        settable: *boolean,
-    ) i32;
+    /// Core Audio's names are four ASCII bytes, big-endian.
+    fn of(selector: *const [4]u8, scope: *const [4]u8) Address {
+        return .{
+            .selector = std.mem.readInt(u32, selector, .big),
+            .scope = std.mem.readInt(u32, scope, .big),
+        };
+    }
+};
+
+const property = struct {
+    const devices: Address = .of("dev#", "glob");
+    const processes: Address = .of("prs#", "glob");
+    const process_of_pid: Address = .of("id2p", "glob");
+    /// coreaudiod has restarted, and every object and listener is gone.
+    const restarted: Address = .of("srst", "glob");
+    const uid: Address = .of("uid ", "glob");
+    const sample_rate: Address = .of("nsrt", "glob");
+    const input_streams: Address = .of("stm#", "inpt");
+    /// Whether any process runs the device.
+    const running: Address = .of("gone", "glob");
+    const process_inputs: Address = .of("pdv#", "inpt");
+    const process_outputs: Address = .of("pdv#", "outp");
+    /// `kAudioDevicePropertyProcessDuckOptOut`.
+    const duck_opt_out: Address = .of("nodk", "outp");
+};
+
+const Buffer = extern struct { channels: u32, byte_count: u32, data: ?[*]u8 };
+/// `count` buffers follow each other in memory from `first` on.
+const BufferList = extern struct { count: u32, first: Buffer };
+
+const core_audio = struct {
+    const Listener = *const fn (
+        object: Object,
+        count: u32,
+        addresses: [*]const Address,
+        context: ?*anyopaque,
+    ) callconv(.c) i32;
+    const IoProc = *const fn (
+        device: Object,
+        now: ?*const anyopaque,
+        input: ?*const BufferList,
+        input_time: ?*const anyopaque,
+        output: ?*const BufferList,
+        output_time: ?*const anyopaque,
+        context: ?*anyopaque,
+    ) callconv(.c) i32;
+
     extern "c" fn AudioObjectGetPropertyData(
-        object: Device,
+        object: Object,
         address: *const Address,
         qualifier_size: u32,
         qualifier: ?*const anyopaque,
@@ -104,166 +112,520 @@ const core_audio = struct {
         data: *anyopaque,
     ) i32;
     extern "c" fn AudioObjectSetPropertyData(
-        object: Device,
+        object: Object,
         address: *const Address,
         qualifier_size: u32,
         qualifier: ?*const anyopaque,
         size: u32,
         data: *const anyopaque,
     ) i32;
-    extern "c" fn AudioDeviceDuck(
-        device: Device,
-        level: f32,
-        start_time: ?*const anyopaque,
-        ramp_duration: f32,
+    extern "c" fn AudioObjectAddPropertyListener(
+        object: Object,
+        address: *const Address,
+        listener: Listener,
+        context: ?*anyopaque,
     ) i32;
+    extern "c" fn AudioObjectRemovePropertyListener(
+        object: Object,
+        address: *const Address,
+        listener: Listener,
+        context: ?*anyopaque,
+    ) i32;
+    extern "c" fn AudioHardwareCreateProcessTap(description: objc.Object, tap: *Object) i32;
+    extern "c" fn AudioHardwareDestroyProcessTap(tap: Object) i32;
+    extern "c" fn AudioHardwareCreateAggregateDevice(description: objc.Object, device: *Object) i32;
+    extern "c" fn AudioHardwareDestroyAggregateDevice(device: Object) i32;
+    extern "c" fn AudioDeviceCreateIOProcID(
+        device: Object,
+        io_proc: IoProc,
+        context: ?*anyopaque,
+        id: *?*anyopaque,
+    ) i32;
+    extern "c" fn AudioDeviceDestroyIOProcID(device: Object, id: *anyopaque) i32;
+    extern "c" fn AudioDeviceStart(device: Object, id: *anyopaque) i32;
+    extern "c" fn AudioDeviceStop(device: Object, id: *anyopaque) i32;
 };
 
-/// The default output device, or null when macOS names none.
-fn default_device() ?Device {
-    var address: Address = .default_output();
-    var device: Device = Object.unknown;
-    var size: u32 = @sizeOf(Device);
-    const status = core_audio.AudioObjectGetPropertyData(
-        Object.system,
-        &address,
+const dispatch = struct {
+    const Queue = *opaque {};
+    const Work = *const fn (context: ?*anyopaque) callconv(.c) void;
+
+    extern "c" fn dispatch_queue_create(label: [*:0]const u8, attributes: ?*anyopaque) Queue;
+    extern "c" fn dispatch_async_f(queue: Queue, context: ?*anyopaque, work: Work) void;
+    extern "c" fn dispatch_after_f(when: u64, queue: Queue, context: ?*anyopaque, work: Work) void;
+    extern "c" fn dispatch_time(base: u64, delta_ns: i64) u64;
+};
+
+/// System Audio Recording. macOS has no public call that reads this grant. A
+/// tap without it hears silence, so apps muted for one would be silent too: no
+/// route starts before the grant is known to be there.
+const Grant = enum {
+    given,
+    refused,
+    unasked,
+
+    const library = "/System/Library/PrivateFrameworks/TCC.framework/TCC";
+    const service = "kTCCServiceAudioCapture";
+    const Preflight = *const fn (service: objc.Object, options: ?*anyopaque) callconv(.c) i32;
+    const Answer = objc.Block(Router, &.{objc.BOOL});
+    const Request = *const fn (
+        service: objc.Object,
+        options: ?*anyopaque,
+        answer: *const Answer,
+    ) callconv(.c) void;
+
+    fn symbol(comptime Function: type, name: [:0]const u8) ?Function {
+        const handle = std.c.dlopen(library, .{ .LAZY = true }) orelse return null;
+        return @ptrCast(@alignCast(std.c.dlsym(handle, name) orelse return null));
+    }
+
+    fn read() Grant {
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const preflight = symbol(Preflight, "TCCAccessPreflight") orelse return .refused;
+        return switch (preflight(objc.nsString(service), null)) {
+            0 => .given,
+            1 => .refused,
+            else => .unasked,
+        };
+    }
+
+    /// Has macOS ask the user. The answer arrives on a thread of its own.
+    fn ask(router: *Router) void {
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const request = symbol(Request, "TCCAccessRequest") orelse return;
+        const answer: Answer = .init(router, answered);
+        request(objc.nsString(service), null, &answer);
+    }
+
+    fn answered(router: *Router, given: objc.BOOL) void {
+        router.show(if (given) .loud else .not_granted);
+        dispatch.dispatch_async_f(router.queue, router, Router.wake);
+    }
+};
+
+/// What the switch does while it is on, for the tooltip. What a call came to
+/// stays until the next one.
+pub const State = enum(u8) {
+    /// Media keeps its level: routed around a call's duck, or not ducked.
+    loud,
+    /// macOS has not granted System Audio Recording.
+    not_granted,
+    /// The call's device is a microphone too, and gets no route.
+    has_microphone,
+    /// Core Audio would not build the route a call needs.
+    failed,
+};
+
+/// Keeps media at its own level through calls. `turn` and `state` are the main
+/// thread's; the rest belongs to the queue.
+pub const Router = struct {
+    queue: dispatch.Queue,
+    /// Called on the main thread when `state` has changed.
+    changed: dispatch.Work,
+    changed_context: *anyopaque,
+    on: std.atomic.Value(bool) = .init(false),
+    state: std.atomic.Value(State) = .init(.loud),
+    /// One is on its way while this is above zero.
+    looks_left: u8 = 0,
+    route: ?Route = null,
+
+    pub fn init(changed_context: *anyopaque, changed: dispatch.Work) Router {
+        return .{
+            .queue = dispatch.dispatch_queue_create("com.aidanp.mactoolkit.duck", null),
+            .changed = changed,
+            .changed_context = changed_context,
+        };
+    }
+
+    /// Turns the switch. The router must not move from here on.
+    pub fn turn(router: *Router, on: bool) void {
+        router.on.store(on, .release);
+        dispatch.dispatch_async_f(router.queue, router, turned);
+    }
+
+    fn turned(context: ?*anyopaque) callconv(.c) void {
+        const router: *Router = @ptrCast(@alignCast(context.?));
+        const on = router.on.load(.acquire);
+        router.listen(on);
+        if (!on) return router.end_route();
+        const grant = Grant.read();
+        router.show(if (grant == .given) .loud else .not_granted);
+        if (grant == .unasked) Grant.ask(router);
+        wake(router);
+    }
+
+    fn show(router: *Router, state: State) void {
+        if (router.state.swap(state, .acq_rel) == state) return;
+        objc.dispatchMain(router.changed_context, router.changed);
+    }
+
+    fn listen(router: *Router, on: bool) void {
+        router.listen_to(object_system, property.devices, on);
+        router.listen_to(object_system, property.restarted, on);
+        var buffer: [devices_max]Object = undefined;
+        for (read_list(object_system, property.devices, &buffer)) |device| {
+            router.listen_to(device, property.running, on);
+        }
+    }
+
+    /// Removes the listener before adding it, so a device can be listened to
+    /// again without being told which ones already are.
+    fn listen_to(router: *Router, object: Object, address: Address, on: bool) void {
+        _ = core_audio.AudioObjectRemovePropertyListener(object, &address, notified, router);
+        if (!on) return;
+        const status =
+            core_audio.AudioObjectAddPropertyListener(object, &address, notified, router);
+        if (status == success) return;
+        std.log.warn("no events from audio object {d}: {d}", .{ object, status });
+    }
+
+    /// Core Audio's own thread.
+    fn notified(
+        _: Object,
+        count: u32,
+        addresses: [*]const Address,
+        context: ?*anyopaque,
+    ) callconv(.c) i32 {
+        const router: *Router = @ptrCast(@alignCast(context.?));
+        for (addresses[0..count]) |address| {
+            const work: dispatch.Work = if (address.selector == property.devices.selector)
+                devices_changed
+            else if (address.selector == property.restarted.selector)
+                service_restarted
+            else
+                wake;
+            dispatch.dispatch_async_f(router.queue, router, work);
+        }
+        return success;
+    }
+
+    /// A new device needs a listener; what it then does is an event of its own.
+    fn devices_changed(context: ?*anyopaque) callconv(.c) void {
+        const router: *Router = @ptrCast(@alignCast(context.?));
+        router.listen(router.on.load(.acquire));
+    }
+
+    fn service_restarted(context: ?*anyopaque) callconv(.c) void {
+        const router: *Router = @ptrCast(@alignCast(context.?));
+        router.end_route();
+        router.listen(router.on.load(.acquire));
+        wake(router);
+    }
+
+    fn wake(context: ?*anyopaque) callconv(.c) void {
+        const router: *Router = @ptrCast(@alignCast(context.?));
+        const looking = router.looks_left > 0;
+        router.looks_left = looks_max;
+        if (!looking) router.look_later();
+    }
+
+    fn look_later(router: *Router) void {
+        assert(router.looks_left > 0);
+        const when = dispatch.dispatch_time(0, look_ms * std.time.ns_per_ms);
+        dispatch.dispatch_after_f(when, router.queue, router, look);
+    }
+
+    /// Starts a route once a call and something to route are there, and ends it
+    /// once the looks have run out without a call.
+    fn look(context: ?*anyopaque) callconv(.c) void {
+        const router: *Router = @ptrCast(@alignCast(context.?));
+        assert(router.looks_left > 0);
+        router.looks_left -= 1;
+        const microphone = router.on.load(.acquire) and microphone_runs();
+        if (!microphone and router.route == null) router.looks_left = 0;
+        const found = if (microphone) Call.find() else null;
+        if (found) |call| {
+            if (router.route != null or call.has_media()) router.route_around(call);
+        } else if (router.looks_left == 0) {
+            router.end_route();
+        }
+        if (router.looks_left > 0) router.look_later();
+    }
+
+    fn route_around(router: *Router, call: Call) void {
+        if (router.route) |route| {
+            if (std.meta.eql(route.call, call)) return;
+            router.end_route();
+        }
+        if (has_microphone(call.device)) return router.show(.has_microphone);
+        if (Grant.read() != .given) return router.show(.not_granted);
+        router.route = Route.start(call) catch return router.show(.failed);
+        router.show(.loud);
+    }
+
+    fn end_route(router: *Router) void {
+        if (router.route) |*route| route.stop();
+        router.route = null;
+    }
+};
+
+/// Every process with a microphone open, and the device the first of them that
+/// also plays does so on, which is the one it ducks. Unused callers are zero.
+/// The rate is here because a tap crackles once its device leaves the one it
+/// was made at.
+const Call = struct {
+    device: Object = object_unknown,
+    sample_rate: f64 = 0,
+    callers: [callers_max]Object = @splat(object_unknown),
+
+    fn find() ?Call {
+        var call: Call = .{};
+        var count: usize = 0;
+        var processes: [processes_max]Object = undefined;
+        for (read_list(object_system, property.processes, &processes)) |process| {
+            var buffer: [devices_max]Object = undefined;
+            if (read_list(process, property.process_inputs, &buffer).len == 0) continue;
+            if (count == callers_max) break;
+            call.callers[count] = process;
+            count += 1;
+            if (call.device != object_unknown) continue;
+            const outputs = read_list(process, property.process_outputs, &buffer);
+            if (outputs.len > 0) call.device = outputs[0];
+        }
+        if (call.device == object_unknown) return null;
+        var size: u32 = @sizeOf(f64);
+        _ = core_audio.AudioObjectGetPropertyData(
+            call.device,
+            &property.sample_rate,
+            0,
+            null,
+            &size,
+            &call.sample_rate,
+        );
+        return call;
+    }
+
+    /// Whether anything outside the call plays to its device.
+    fn has_media(call: *const Call) bool {
+        var processes: [processes_max]Object = undefined;
+        for (read_list(object_system, property.processes, &processes)) |process| {
+            if (std.mem.findScalar(Object, &call.callers, process) != null) continue;
+            var buffer: [devices_max]Object = undefined;
+            const outputs = read_list(process, property.process_outputs, &buffer);
+            if (std.mem.findScalar(Object, outputs, call.device) != null) return true;
+        }
+        return false;
+    }
+};
+
+/// The other apps' audio, taken from the call's device and played back to it.
+/// It ends with this process whatever happens to it: coreaudiod then removes
+/// the tap, and the apps are heard directly again.
+const Route = struct {
+    call: Call,
+    tap: Object = object_unknown,
+    aggregate: Object = object_unknown,
+    io_proc: ?*anyopaque = null,
+
+    fn start(call: Call) error{CoreAudio}!Route {
+        assert(call.device != object_unknown);
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const own = own_process();
+        // A tap that did not leave this process out would play itself back.
+        if (own == object_unknown) return error.CoreAudio;
+        var route: Route = .{ .call = call };
+        errdefer route.stop();
+        const opted_out: u32 = 1;
+        try check("the duck opt-out", core_audio.AudioObjectSetPropertyData(
+            call.device,
+            &property.duck_opt_out,
+            0,
+            null,
+            @sizeOf(u32),
+            &opted_out,
+        ));
+        const device_uid = try read_uid(call.device);
+        defer objc.release(device_uid);
+        const description = describe_tap(own, &call, device_uid);
+        defer objc.release(description);
+        try check("the tap", core_audio.AudioHardwareCreateProcessTap(description, &route.tap));
+        try check("the aggregate device", core_audio.AudioHardwareCreateAggregateDevice(
+            describe_aggregate(device_uid, description),
+            &route.aggregate,
+        ));
+        try check("the IOProc", core_audio.AudioDeviceCreateIOProcID(
+            route.aggregate,
+            copy,
+            null,
+            &route.io_proc,
+        ));
+        try check("the start", core_audio.AudioDeviceStart(route.aggregate, route.io_proc.?));
+        return route;
+    }
+
+    fn stop(route: *Route) void {
+        if (route.io_proc) |io_proc| {
+            _ = core_audio.AudioDeviceStop(route.aggregate, io_proc);
+            _ = core_audio.AudioDeviceDestroyIOProcID(route.aggregate, io_proc);
+        }
+        if (route.aggregate != object_unknown) {
+            _ = core_audio.AudioHardwareDestroyAggregateDevice(route.aggregate);
+        }
+        if (route.tap != object_unknown) _ = core_audio.AudioHardwareDestroyProcessTap(route.tap);
+        route.* = undefined;
+    }
+
+    fn check(comptime step: []const u8, status: i32) error{CoreAudio}!void {
+        if (status == success) return;
+        std.log.err("media ducks: Core Audio refused " ++ step ++ ": {d}", .{status});
+        return error.CoreAudio;
+    }
+};
+
+/// A `CATapDescription` of the device's first stream, from every process but the
+/// call's and this one, which are muted there while the tap is read.
+fn describe_tap(own: Object, call: *const Call, device_uid: objc.Object) objc.Object {
+    assert(own != object_unknown);
+    const muted_when_tapped: objc.NSInteger = 2;
+    const excluded = objc.msg(objc.Object, objc.class("NSMutableArray"), "array", .{});
+    for ([_]Object{own} ++ call.callers) |process| {
+        if (process == object_unknown) continue;
+        const number =
+            objc.msg(objc.Object, objc.class("NSNumber"), "numberWithUnsignedInt:", .{process});
+        objc.msg(void, excluded, "addObject:", .{number});
+    }
+    const description = objc.msg(
+        objc.Object,
+        objc.alloc("CATapDescription"),
+        "initExcludingProcesses:andDeviceUID:withStream:",
+        .{ excluded, device_uid, @as(objc.NSInteger, 0) },
+    );
+    objc.msg(void, description, "setName:", .{objc.nsString("mac-toolkit")});
+    objc.msg(void, description, "setPrivate:", .{objc.YES});
+    objc.msg(void, description, "setMuteBehavior:", .{muted_when_tapped});
+    return description;
+}
+
+/// The device with the tap as its one input stream, seen by this process only.
+fn describe_aggregate(device_uid: objc.Object, tap_description: objc.Object) objc.Object {
+    const uuid = objc.msg(objc.Object, tap_description, "UUID", .{});
+    const tap_uid = objc.msg(objc.Object, uuid, "UUIDString", .{});
+    const yes = objc.msg(objc.Object, objc.class("NSNumber"), "numberWithInt:", .{@as(c_int, 1)});
+    const description = objc.msg(objc.Object, objc.class("NSMutableDictionary"), "dictionary", .{});
+    // A tap's identifier is unique, so it serves its aggregate too.
+    set(description, "uid", tap_uid);
+    set(description, "name", objc.nsString("mac-toolkit"));
+    set(description, "private", yes);
+    set(description, "master", device_uid);
+    set(description, "subdevices", list_of_uid(device_uid));
+    set(description, "taps", list_of_uid(tap_uid));
+    return description;
+}
+
+fn list_of_uid(uid: objc.Object) objc.Object {
+    const entry = objc.msg(objc.Object, objc.class("NSMutableDictionary"), "dictionary", .{});
+    set(entry, "uid", uid);
+    return objc.msg(objc.Object, objc.class("NSArray"), "arrayWithObject:", .{entry});
+}
+
+fn set(dictionary: objc.Object, key: []const u8, value: objc.Object) void {
+    objc.msg(void, dictionary, "setObject:forKey:", .{ value, objc.nsString(key) });
+}
+
+/// The audio thread: nothing here may wait or allocate. The tap is the one
+/// input. A device in the middle of a change can hand over buffers that are
+/// missing, empty or of another size; the output is silent until written.
+fn copy(
+    _: Object,
+    _: ?*const anyopaque,
+    input: ?*const BufferList,
+    _: ?*const anyopaque,
+    output: ?*const BufferList,
+    _: ?*const anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) i32 {
+    const inputs = input orelse return success;
+    const outputs = output orelse return success;
+    if (inputs.count == 0 or outputs.count == 0) return success;
+    const from = inputs.first;
+    const to = outputs.first;
+    if (from.channels != to.channels) return success;
+    const count = @min(from.byte_count, to.byte_count);
+    @memcpy((to.data orelse return success)[0..count], (from.data orelse return success)[0..count]);
+    return success;
+}
+
+fn microphone_runs() bool {
+    var devices: [devices_max]Object = undefined;
+    for (read_list(object_system, property.devices, &devices)) |device| {
+        if (!has_microphone(device)) continue;
+        var running: [1]u32 = undefined;
+        const values = read_list(device, property.running, &running);
+        if (values.len == 1 and values[0] != 0) return true;
+    }
+    return false;
+}
+
+fn has_microphone(device: Object) bool {
+    var stream: [1]Object = undefined;
+    return read_list(device, property.input_streams, &stream).len > 0;
+}
+
+fn own_process() Object {
+    const pid = std.c.getpid();
+    var process: Object = object_unknown;
+    var size: u32 = @sizeOf(Object);
+    _ = core_audio.AudioObjectGetPropertyData(
+        object_system,
+        &property.process_of_pid,
+        @sizeOf(@TypeOf(pid)),
+        &pid,
+        &size,
+        &process,
+    );
+    return process;
+}
+
+/// The property's 32-bit values, as many as fit; none when it cannot be read.
+fn read_list(object: Object, address: Address, buffer: []u32) []const u32 {
+    var size: u32 = @intCast(buffer.len * @sizeOf(u32));
+    const status =
+        core_audio.AudioObjectGetPropertyData(object, &address, 0, null, &size, buffer.ptr);
+    if (status != success) return buffer[0..0];
+    return buffer[0 .. size / @sizeOf(u32)];
+}
+
+/// The device's identifier, an NSString for the caller to release.
+fn read_uid(device: Object) error{CoreAudio}!objc.Object {
+    var uid: ?objc.Object = null;
+    var size: u32 = @sizeOf(?objc.Object);
+    try Route.check("the device's name", core_audio.AudioObjectGetPropertyData(
+        device,
+        &property.uid,
         0,
         null,
         &size,
-        &device,
-    );
-    if (status != success) return null;
-    if (device == Object.unknown) return null;
-    return device;
+        @ptrCast(&uid),
+    ));
+    return uid orelse error.CoreAudio;
 }
-
-const Read = union(enum) {
-    value: u32,
-    absent,
-    read_only,
-    failed: i32,
-};
-
-fn read(device: Device, address: Address) Read {
-    var mutable_address = address;
-    if (core_audio.AudioObjectHasProperty(device, &mutable_address) == 0) return .absent;
-    var settable: core_audio.boolean = 0;
-    const settable_status = core_audio.AudioObjectIsPropertySettable(
-        device,
-        &mutable_address,
-        &settable,
-    );
-    if (settable_status != success) return .{ .failed = settable_status };
-    if (settable == 0) return .read_only;
-    var value: u32 = 0;
-    var size: u32 = payload_bytes;
-    const status = core_audio.AudioObjectGetPropertyData(
-        device,
-        &mutable_address,
-        0,
-        null,
-        &size,
-        &value,
-    );
-    if (status != success) return .{ .failed = status };
-    assert(size == payload_bytes);
-    return .{ .value = value };
-}
-
-fn write(device: Device, address: Address, value: u32) i32 {
-    var mutable_address = address;
-    var payload = value;
-    return core_audio.AudioObjectSetPropertyData(
-        device,
-        &mutable_address,
-        0,
-        null,
-        payload_bytes,
-        &payload,
-    );
-}
-
-/// The device whose exemption is on, and whether its level has been ramped
-/// back up since this pass started caring about it.
-pub const Guard = struct {
-    device: Device = Object.unknown,
-    ramped: bool = false,
-
-    /// Exempts the default output device from ducking. Nothing is written when
-    /// it is already exempt, and the ramp happens once per device.
-    pub fn hold(guard: *Guard) Outcome {
-        const device = default_device() orelse return .no_device;
-        if (device != guard.device) {
-            // Another device is playing now: this one is not ours to touch.
-            if (guard.device != Object.unknown) _ = write(guard.device, .no_duck(), ducking);
-            guard.device = device;
-            guard.ramped = false;
-        }
-        switch (read(device, .no_duck())) {
-            .absent => return .no_property,
-            .read_only => return .read_only,
-            .failed => |status| return .{ .failed = status },
-            .value => |value| if (value != exempt) {
-                const status = write(device, .no_duck(), exempt);
-                if (status != success) return .{ .failed = status };
-            },
-        }
-        if (!guard.ramped) {
-            // A call may have ducked the device before the exemption was on;
-            // one ramp up undoes it. Nothing depends on its status: the
-            // exemption is what keeps the level, and this may be missing on a
-            // macOS that never had Call Guard.
-            _ = core_audio.AudioDeviceDuck(device, unity, null, ramp_seconds);
-            guard.ramped = true;
-        }
-        return .held;
-    }
-
-    /// Lets the device duck again; macOS applies it from its next call, since
-    /// it re-ducks on its own schedule and never says which level it used, so
-    /// a call in progress keeps the level it has. Called when the switch goes
-    /// off, when the app quits, and on every pass of a launch that starts with
-    /// the switch off, because the exemption outlives the process. Returns the
-    /// status of a write that failed.
-    pub fn release(guard: *Guard) ?i32 {
-        const tracked = guard.device;
-        guard.device = Object.unknown;
-        guard.ramped = false;
-        // A launch that starts with the switch off has no device of its own to
-        // clear, and a crash may have left one exempt.
-        const device = if (tracked != Object.unknown) tracked else default_device() orelse return null;
-        switch (read(device, .no_duck())) {
-            .absent, .read_only => return null,
-            .failed => |status| return status,
-            .value => |value| if (value == ducking) return null,
-        }
-        const status = write(device, .no_duck(), ducking);
-        return if (status == success) null else status;
-    }
-};
 
 const testing = std.testing;
 
-test "the exemption selector is the four bytes Core Audio reads" {
-    try testing.expectEqual(@as(u32, 0x6e6f_646b), selector_no_duck);
-    try testing.expectEqual(@as(u32, 0x6e6f_646b), fourcc("nodk"));
-    try testing.expectEqual(@as(u32, 0x644f_7574), fourcc("dOut"));
-    try testing.expectEqual(@as(u32, 0x6f75_7470), scope_output);
-}
-
-test "the exemption is one UInt32 on the output scope of the main element" {
-    const address: Address = .no_duck();
-    try testing.expectEqual(selector_no_duck, address.selector);
-    try testing.expectEqual(scope_output, address.scope);
-    try testing.expectEqual(element_main, address.element);
-    try testing.expectEqual(@as(usize, 12), @sizeOf(Address));
-    try testing.expectEqual(@as(u32, 4), payload_bytes);
-    try testing.expectEqual(@as(u32, 1), exempt);
-    try testing.expectEqual(@as(u32, 0), ducking);
-}
-
-test "the level a ramp restores is unity, over half a second" {
-    try testing.expectEqual(@as(f32, 1.0), unity);
-    try testing.expectEqual(@as(f32, 0.5), ramp_seconds);
-    assert(@as(f32, 0.0) != unity);
+test "the audio thread never copies past either buffer, or from or to a missing one" {
+    var tap: [8]u8 = @splat(1);
+    var speaker: [8]u8 = @splat(0);
+    var input: BufferList = .{
+        .count = 1,
+        .first = .{ .channels = 2, .byte_count = tap.len, .data = &tap },
+    };
+    var output: BufferList = .{
+        .count = 1,
+        .first = .{ .channels = 2, .byte_count = 4, .data = &speaker },
+    };
+    _ = copy(0, null, &input, null, &output, null, null);
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1, 0, 0, 0, 0 }, &speaker);
+    input.first.byte_count = 2;
+    output.first.byte_count = speaker.len;
+    speaker = @splat(0);
+    _ = copy(0, null, &input, null, &output, null, null);
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 0, 0, 0, 0, 0, 0 }, &speaker);
+    output.first.data = null;
+    _ = copy(0, null, &input, null, &output, null, null);
+    input.count = 0;
+    _ = copy(0, null, &input, null, &output, null, null);
+    _ = copy(0, null, null, null, &output, null, null);
 }

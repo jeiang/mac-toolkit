@@ -18,7 +18,7 @@
     }:
     let
       lib = nixpkgs.lib;
-      # caffeinate and the duck property are macOS's; nixpkgs-unstable dropped
+      # caffeinate and Core Audio's taps are macOS's; nixpkgs-unstable dropped
       # x86_64-darwin.
       systems = [ "aarch64-darwin" ];
       forSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
