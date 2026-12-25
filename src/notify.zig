@@ -16,33 +16,37 @@ pub const Notifier = struct {
     /// macOS drops what is posted.
     refused: std.atomic.Value(bool) = .init(false),
 
-    /// Has macOS ask the user, once: it remembers the answer. The notifier must
-    /// not move from here on.
+    /// The notifier must not move from here on.
     pub fn start(notifier: *Notifier) void {
         assert(notifier.center == null);
         const pool = objc.Pool.push();
         defer pool.pop();
         const bundle = objc.msg(objc.Object, objc.class("NSBundle"), "mainBundle", .{});
         if (objc.msg(?objc.Object, bundle, "bundleIdentifier", .{}) == null) return;
-        const center = objc.msg(
+        notifier.center = objc.msg(
             objc.Object,
             objc.class("UNUserNotificationCenter"),
             "currentNotificationCenter",
             .{},
         );
+        notifier.ask();
+    }
+
+    /// Reads the user's answer, which System Settings can change. macOS asks for
+    /// it only while there is none.
+    pub fn ask(notifier: *Notifier) void {
+        const center = notifier.center orelse return;
         const answer: objc.Block(Notifier, &.{ objc.BOOL, ?objc.Object }) =
             .init(notifier, answered);
         objc.msg(void, center, "requestAuthorizationWithOptions:completionHandler:", .{
             authorization_options,
             @as(*const anyopaque, @ptrCast(&answer)),
         });
-        notifier.center = center;
     }
 
     /// On a queue of the center's own.
     fn answered(notifier: *Notifier, allowed: objc.BOOL, _: ?objc.Object) void {
-        if (allowed) return;
-        notifier.refused.store(true, .release);
+        if (notifier.refused.swap(!allowed, .acq_rel) == !allowed) return;
         objc.dispatchMain(notifier.changed_context, notifier.changed);
     }
 

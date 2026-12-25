@@ -34,8 +34,9 @@ The icon's menu has:
 The **photo alarm** has no switch. In a long FaceTime call the Live Photos you
 take can stop arriving: the other phone takes the photo and says so, the file
 never comes, and only a new call brings them back. When a file is 30 seconds
-late, a notification says to hang up and call again, once a call. It runs while
-Keep Media Loud is on, which is what notices a call.
+late, a notification says to hang up and call again, and the alarm rests until
+the next call (a call that changes its audio device can count as one). It runs
+while Keep Media Loud is on, which is what notices a call.
 
 The tooltip says what all three are doing: `awake · media loud · mouse
 reversed`, or `asleep · media ducks · mouse needs Accessibility`. It ends with
@@ -57,9 +58,9 @@ recording indicator while audio is routed. Without the grant nothing is tapped
 or muted, media ducks, and the tooltip says so. Keep Awake needs no permissions.
 
 The photo alarm needs **Notifications**, which macOS asks for at the first
-launch; the tooltip says when they are off. In a call it reads from macOS's log
-what FaceTime writes when a photo is taken and when its file comes. No name and
-no picture is in it.
+launch. The tooltip says when they are off, as of the launch or the last call's
+start. In a call the alarm reads from macOS's log what FaceTime writes when a
+photo is taken and when its file comes. No name and no picture is in it.
 
 ## Limits
 

@@ -270,7 +270,9 @@ fn keep_flag(kv: nanoui.kv.Store, key: []const u8, value: bool) void {
 
 fn router_changed(context: ?*anyopaque) callconv(.c) void {
     const menu: *Menu = @ptrCast(@alignCast(context.?));
-    menu.watcher.follow(menu.router.calling.load(.acquire));
+    const calling = menu.router.calling.load(.acquire);
+    if (calling and !menu.watcher.calling) menu.notifier.ask();
+    menu.watcher.follow(calling);
     menu.show_tooltip();
 }
 
