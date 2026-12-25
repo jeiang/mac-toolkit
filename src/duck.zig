@@ -243,6 +243,8 @@ pub const Router = struct {
     looks_left: u8 = 0,
     /// What the last look found.
     calling: bool = false,
+    /// One is on its way for each time the call has gone.
+    unducks_left: u8 = 0,
     route: ?Route = null,
 
     pub fn init(changed_context: *anyopaque, changed: dispatch.Work) Router {
@@ -349,19 +351,21 @@ pub const Router = struct {
         const found = if (microphone) Call.find() else null;
         if (found) |call| {
             if (router.route != null or call.has_media()) router.route_around(call);
+        } else if (router.calling and router.route != null) {
+            router.unducks_left += 1;
+            router.later(unduck_ms, unducked);
         }
         router.calling = found != null;
         router.looks_left = if (microphone) router.looks_left - 1 else 0;
-        if (router.looks_left > 0) {
-            router.later(look_ms, look);
-        } else if (!router.calling and router.route != null) {
-            router.later(unduck_ms, unducked);
-        }
+        if (router.looks_left > 0) router.later(look_ms, look);
     }
 
+    /// Ends the route, unless the call is back or has gone again since.
     fn unducked(context: ?*anyopaque) callconv(.c) void {
         const router: *Router = @ptrCast(@alignCast(context.?));
-        if (!router.calling) router.end_route();
+        assert(router.unducks_left > 0);
+        router.unducks_left -= 1;
+        if (router.unducks_left == 0 and !router.calling) router.end_route();
     }
 
     fn route_around(router: *Router, call: Call) void {
