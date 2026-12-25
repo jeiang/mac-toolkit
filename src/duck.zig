@@ -43,11 +43,13 @@ const object_unknown: Object = 0;
 const object_system: Object = 1;
 
 /// A look at the processes follows a device's event by this long, so that a
-/// call's burst of them costs one, and repeats while things settle. A call
-/// closes its microphone before its duck has ramped back up, which FaceTime
-/// takes two seconds over: the looks outlast that, and the route with them.
+/// call's burst of them costs one. An event just before a look can be ahead of
+/// what the look reads, so another follows.
 const look_ms = 300;
-const looks_max = 10;
+const looks_max = 2;
+/// A call closes its microphone before its duck has ramped back up, which
+/// FaceTime takes two seconds over: the route outlasts that.
+const unduck_ms = 3000;
 
 const devices_max = 64;
 const processes_max = 512;
@@ -239,6 +241,10 @@ pub const Router = struct {
     state: std.atomic.Value(State) = .init(.loud),
     /// One is on its way while this is above zero.
     looks_left: u8 = 0,
+    /// What the last look found.
+    calling: bool = false,
+    /// One is on its way for each time the call has gone.
+    unducks_left: u8 = 0,
     route: ?Route = null,
 
     pub fn init(changed_context: *anyopaque, changed: dispatch.Work) Router {
@@ -277,6 +283,7 @@ pub const Router = struct {
         var buffer: [devices_max]Object = undefined;
         for (read_list(object_system, property.devices, &buffer)) |device| {
             router.listen_to(device, property.running, on);
+            router.listen_to(device, property.sample_rate, on);
         }
     }
 
@@ -328,30 +335,37 @@ pub const Router = struct {
         const router: *Router = @ptrCast(@alignCast(context.?));
         const looking = router.looks_left > 0;
         router.looks_left = looks_max;
-        if (!looking) router.look_later();
+        if (!looking) router.later(look_ms, look);
     }
 
-    fn look_later(router: *Router) void {
-        assert(router.looks_left > 0);
-        const when = dispatch.dispatch_time(0, look_ms * std.time.ns_per_ms);
-        dispatch.dispatch_after_f(when, router.queue, router, look);
+    fn later(router: *Router, delay_ms: i64, work: dispatch.Work) void {
+        const when = dispatch.dispatch_time(0, delay_ms * std.time.ns_per_ms);
+        dispatch.dispatch_after_f(when, router.queue, router, work);
     }
 
-    /// Starts a route once a call and something to route are there, and ends it
-    /// once the looks have run out without a call.
+    /// Starts a route once a call and something to route are there.
     fn look(context: ?*anyopaque) callconv(.c) void {
         const router: *Router = @ptrCast(@alignCast(context.?));
         assert(router.looks_left > 0);
-        router.looks_left -= 1;
         const microphone = router.on.load(.acquire) and microphone_runs();
-        if (!microphone and router.route == null) router.looks_left = 0;
         const found = if (microphone) Call.find() else null;
         if (found) |call| {
             if (router.route != null or call.has_media()) router.route_around(call);
-        } else if (router.looks_left == 0) {
-            router.end_route();
+        } else if (router.calling and router.route != null) {
+            router.unducks_left += 1;
+            router.later(unduck_ms, unducked);
         }
-        if (router.looks_left > 0) router.look_later();
+        router.calling = found != null;
+        router.looks_left = if (microphone) router.looks_left - 1 else 0;
+        if (router.looks_left > 0) router.later(look_ms, look);
+    }
+
+    /// Ends the route, unless the call is back or has gone again since.
+    fn unducked(context: ?*anyopaque) callconv(.c) void {
+        const router: *Router = @ptrCast(@alignCast(context.?));
+        assert(router.unducks_left > 0);
+        router.unducks_left -= 1;
+        if (router.unducks_left == 0 and !router.calling) router.end_route();
     }
 
     fn route_around(router: *Router, call: Call) void {

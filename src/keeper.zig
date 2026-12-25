@@ -4,6 +4,7 @@
 //! never one the system has given to another process.
 const std = @import("std");
 const assert = std.debug.assert;
+const fdwatch = @import("nanoui").fdwatch;
 const caffeinate = @import("caffeinate.zig");
 
 /// waitpid calls retried when a signal interrupts them.
@@ -12,12 +13,20 @@ const interrupted_max = 16;
 pub const Keeper = struct {
     io: std.Io,
     pid: ?std.c.pid_t = null,
+    watch: ?fdwatch.Watch = null,
 
     pub fn running(keeper: *const Keeper) bool {
         return keeper.pid != null;
     }
 
-    pub fn start(keeper: *Keeper, settings: caffeinate.Settings) std.process.SpawnError!void {
+    /// Calls `ended(context)` on the main thread when caffeinate ends on its
+    /// own, for `stop` to reap it.
+    pub fn start(
+        keeper: *Keeper,
+        settings: caffeinate.Settings,
+        context: *anyopaque,
+        ended: fdwatch.Handler,
+    ) !void {
         assert(keeper.pid == null);
         const own_pid = std.c.getpid();
         assert(own_pid > 0);
@@ -31,33 +40,27 @@ pub const Keeper = struct {
         });
         keeper.pid = child.id.?;
         assert(keeper.pid.? > 0);
+        errdefer keeper.stop();
+        keeper.watch = try fdwatch.exited(keeper.pid.?, context, ended);
     }
 
     /// Ends caffeinate, which then releases its assertions, and reaps it.
     pub fn stop(keeper: *Keeper) void {
         const pid = keeper.pid orelse return;
+        if (keeper.watch) |watch| watch.cancel();
         // Fails only when the process is gone already: waitpid still reaps it.
         _ = std.c.kill(pid, .TERM);
-        _ = wait(pid, 0);
+        reap(pid);
         keeper.pid = null;
-    }
-
-    /// True when caffeinate was running and has ended since.
-    pub fn reap(keeper: *Keeper) bool {
-        const pid = keeper.pid orelse return false;
-        if (wait(pid, std.c.W.NOHANG) == 0) return false;
-        // Its pid, or -1 when it is not this process's child: gone either way.
-        keeper.pid = null;
-        return true;
+        keeper.watch = null;
     }
 };
 
-fn wait(pid: std.c.pid_t, options: c_int) std.c.pid_t {
+fn reap(pid: std.c.pid_t) void {
     assert(pid > 0);
     var status: c_int = 0;
     for (0..interrupted_max) |_| {
-        const result = std.c.waitpid(pid, &status, options);
-        if (result != -1 or std.posix.errno(result) != .INTR) return result;
+        const result = std.c.waitpid(pid, &status, 0);
+        if (result != -1 or std.posix.errno(result) != .INTR) return;
     }
-    return -1;
 }

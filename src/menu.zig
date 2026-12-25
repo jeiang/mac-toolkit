@@ -4,8 +4,7 @@
 //! call asks for; Natural Scrolling reverses a mouse wheel and leaves the
 //! trackpad with the direction System Settings chose.
 //!
-//! One timer reaps a caffeinate that ended on its own and starts the tap once
-//! macOS allows it. It runs only while one of those is awaited.
+//! Nothing here polls: caffeinate's end and a changed permission are events.
 const std = @import("std");
 const assert = std.debug.assert;
 const nanoui = @import("nanoui");
@@ -13,7 +12,6 @@ const caffeinate = @import("caffeinate.zig");
 const duck = @import("duck.zig");
 const scroll = @import("scroll.zig");
 const Keeper = @import("keeper.zig").Keeper;
-const Timer = @import("timer.zig").Timer;
 
 pub const app_name = "mac-toolkit";
 
@@ -22,9 +20,6 @@ const Item = nanoui.menu.Item;
 
 /// SF Symbols: the toolkit's sliders in the menu bar, whatever the state.
 const symbol = "slider.horizontal.3";
-/// Short enough that caffeinate's end and a new Accessibility grant show at
-/// once.
-const pass_ms = 500;
 const awake_id = "awake";
 const duck_id = "duck";
 const scroll_id = "scroll";
@@ -46,7 +41,6 @@ pub const Menu = struct {
     /// caffeinate would not start, until it starts or is turned off.
     awake_failed: bool = false,
     tray: ?*nanoui.Tray = null,
-    tick: Timer = .{},
     tooltip_buffer: [tooltip_bytes_max]u8 = undefined,
 
     pub fn start(menu: *Menu) !void {
@@ -102,30 +96,26 @@ pub const Menu = struct {
         menu.router = .init(menu, media_changed);
         menu.tray = try menu.app.newTray(.{ .symbol = symbol, .menu = &items });
         if (menu.ducking) menu.router.turn(true);
-        menu.apply();
+        scroll.watch_permissions(menu, permission_changed);
+        menu.start_allowed_tap();
         // Only macOS can ask for the tap's grant, and one dialog a launch is
         // enough: a switch that is on with nothing behind it is worse.
         if (menu.reverser.enabled and !menu.reverser.running()) scroll.prompt();
     }
 
-    /// Ends what the menu started: the tick, caffeinate, and the tap. A route
-    /// ends with the process.
+    /// Ends what the menu started: caffeinate and the tap. A route ends with the
+    /// process.
     pub fn stop(menu: *Menu) void {
-        menu.tick.stop();
         if (menu.keeper.running()) menu.keeper.stop();
         if (menu.reverser.running()) menu.reverser.stop();
     }
 
-    /// One pass: reap caffeinate if it ended on its own, start the tap macOS
-    /// may have started allowing, and keep the tick only while something still
-    /// needs it.
-    fn apply(menu: *Menu) void {
-        if (menu.keeper.reap()) menu.show_awake();
+    /// Starts the tap if it is wanted and macOS allows it.
+    fn start_allowed_tap(menu: *Menu) void {
         if (menu.reverser.enabled and !menu.reverser.running() and scroll.trusted()) {
             _ = menu.reverser.start();
         }
         menu.show_tooltip();
-        menu.tick_while_needed();
     }
 
     fn awake_clicked(menu: *Menu, item: *Item) void {
@@ -155,13 +145,11 @@ pub const Menu = struct {
         keep_flag(menu.kv, scroll_key, menu.reverser.enabled);
         if (!menu.reverser.enabled) {
             if (menu.reverser.running()) menu.reverser.stop();
-        } else if (!menu.reverser.running()) {
-            // A tap that changes events needs the grant; macOS shows its
-            // prompt, and the next pass starts the tap once it is given.
-            if (!scroll.trusted()) scroll.prompt();
-            _ = menu.reverser.start();
+        } else if (!scroll.trusted()) {
+            // The tap starts once the grant is given.
+            scroll.prompt();
         }
-        menu.apply();
+        menu.start_allowed_tap();
     }
 
     fn settings_changed(menu: *Menu) void {
@@ -176,7 +164,7 @@ pub const Menu = struct {
 
     fn start_caffeinate(menu: *Menu) void {
         assert(!menu.keeper.running());
-        menu.keeper.start(menu.settings) catch |err| {
+        menu.keeper.start(menu.settings, menu, caffeinate_ended) catch |err| {
             std.log.err("{s} did not start: {t}", .{ caffeinate.program, err });
             menu.awake_failed = true;
             menu.show_awake();
@@ -198,7 +186,6 @@ pub const Menu = struct {
         assert(!(on and menu.awake_failed));
         if (menu.tray.?.menuItem(awake_id)) |item| item.setChecked(on);
         menu.show_tooltip();
-        menu.tick_while_needed();
     }
 
     fn show_tooltip(menu: *Menu) void {
@@ -228,21 +215,6 @@ pub const Menu = struct {
             .{ awake, media, pointer },
         ) catch "mac-toolkit";
         menu.tray.?.setTooltip(text);
-    }
-
-    /// The tick runs while something is awaited: caffeinate's end, or the grant
-    /// that lets the tap start.
-    fn tick_while_needed(menu: *Menu) void {
-        const tap_awaited = menu.reverser.enabled and !menu.reverser.running();
-        const needed = menu.keeper.running() or tap_awaited;
-        if (!needed) {
-            if (menu.tick.running()) menu.tick.stop();
-            return;
-        }
-        if (menu.tick.running()) return;
-        if (!menu.tick.start(pass_ms, menu, pass)) {
-            std.log.warn("no timer: caffeinate's end and a new grant go unseen", .{});
-        }
     }
 };
 
@@ -280,10 +252,15 @@ fn media_changed(context: ?*anyopaque) callconv(.c) void {
     menu.show_tooltip();
 }
 
-fn pass(_: *anyopaque, context: ?*anyopaque) callconv(.c) void {
+fn caffeinate_ended(context: ?*anyopaque) callconv(.c) void {
     const menu: *Menu = @ptrCast(@alignCast(context.?));
-    assert(menu.tick.running());
-    menu.apply();
+    assert(menu.keeper.running());
+    menu.stop_caffeinate();
+}
+
+fn permission_changed(context: *anyopaque, _: c_int) void {
+    const menu: *Menu = @ptrCast(@alignCast(context));
+    menu.start_allowed_tap();
 }
 
 const testing = std.testing;
