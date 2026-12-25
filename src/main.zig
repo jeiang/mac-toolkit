@@ -30,5 +30,6 @@ test {
     _ = @import("caffeinate.zig");
     _ = @import("duck.zig");
     _ = @import("menu.zig");
+    _ = @import("photos.zig");
     _ = @import("scroll.zig");
 }

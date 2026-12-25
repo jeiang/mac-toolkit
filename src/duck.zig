@@ -230,19 +230,19 @@ pub const State = enum(u8) {
     failed,
 };
 
-/// Keeps media at its own level through calls. `turn` and `state` are the main
-/// thread's; the rest belongs to the queue.
+/// Keeps media at its own level through calls. `turn`, `state` and `calling` are
+/// the main thread's; the rest belongs to the queue.
 pub const Router = struct {
     queue: dispatch.Queue,
-    /// Called on the main thread when `state` has changed.
+    /// Called on the main thread when `state` or `calling` has changed.
     changed: dispatch.Work,
     changed_context: *anyopaque,
     on: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(State) = .init(.loud),
     /// One is on its way while this is above zero.
     looks_left: u8 = 0,
-    /// What the last look found.
-    calling: bool = false,
+    /// What the last look found, while the switch is on.
+    calling: std.atomic.Value(bool) = .init(false),
     /// One is on its way for each time the call has gone.
     unducks_left: u8 = 0,
     route: ?Route = null,
@@ -265,7 +265,10 @@ pub const Router = struct {
         const router: *Router = @ptrCast(@alignCast(context.?));
         const on = router.on.load(.acquire);
         router.listen(on);
-        if (!on) return router.end_route();
+        if (!on) {
+            router.show_call(false);
+            return router.end_route();
+        }
         const grant = Grant.read();
         router.show(if (grant == .given) .loud else .not_granted);
         if (grant == .unasked) Grant.ask(router);
@@ -274,6 +277,11 @@ pub const Router = struct {
 
     fn show(router: *Router, state: State) void {
         if (router.state.swap(state, .acq_rel) == state) return;
+        objc.dispatchMain(router.changed_context, router.changed);
+    }
+
+    fn show_call(router: *Router, calling: bool) void {
+        if (router.calling.swap(calling, .acq_rel) == calling) return;
         objc.dispatchMain(router.changed_context, router.changed);
     }
 
@@ -351,11 +359,11 @@ pub const Router = struct {
         const found = if (microphone) Call.find() else null;
         if (found) |call| {
             if (router.route != null or call.has_media()) router.route_around(call);
-        } else if (router.calling and router.route != null) {
+        } else if (router.calling.load(.acquire) and router.route != null) {
             router.unducks_left += 1;
             router.later(unduck_ms, unducked);
         }
-        router.calling = found != null;
+        router.show_call(found != null);
         router.looks_left = if (microphone) router.looks_left - 1 else 0;
         if (router.looks_left > 0) router.later(look_ms, look);
     }
@@ -365,7 +373,7 @@ pub const Router = struct {
         const router: *Router = @ptrCast(@alignCast(context.?));
         assert(router.unducks_left > 0);
         router.unducks_left -= 1;
-        if (router.unducks_left == 0 and !router.calling) router.end_route();
+        if (router.unducks_left == 0 and !router.calling.load(.acquire)) router.end_route();
     }
 
     fn route_around(router: *Router, call: Call) void {

@@ -6,6 +6,13 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 
 ## [Unreleased]
 
+### Added
+
+- A photo alarm: when a Live Photo taken in a FaceTime call has not arrived
+  after 30 seconds, a notification says to hang up and call again, which is what
+  brings them back. It runs while **Keep Media Loud** is on, and needs the
+  Notifications permission, which macOS asks for at the first launch.
+
 ### Fixed
 
 - **Keep Media Loud** reaches other apps. The `'nodk'` exemption covers only the
