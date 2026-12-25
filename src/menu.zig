@@ -1,11 +1,11 @@
 //! The one menu bar icon and its menu: three small utilities behind one icon.
 //! Keep Awake runs `/usr/bin/caffeinate` with the flags and duration chosen in
-//! its submenu; Keep Media Loud exempts the output device from the ducking a
+//! its submenu; Keep Media Loud plays other apps' audio around the ducking a
 //! call asks for; Natural Scrolling reverses a mouse wheel and leaves the
 //! trackpad with the direction System Settings chose.
 //!
-//! One timer passes over all three: it reaps a caffeinate that ended on its
-//! own, repeats the duck write, and starts the tap once macOS allows it.
+//! One timer reaps a caffeinate that ended on its own and starts the tap once
+//! macOS allows it. It runs only while one of those is awaited.
 const std = @import("std");
 const assert = std.debug.assert;
 const nanoui = @import("nanoui");
@@ -22,9 +22,8 @@ const Item = nanoui.menu.Item;
 
 /// SF Symbols: the toolkit's sliders in the menu bar, whatever the state.
 const symbol = "slider.horizontal.3";
-/// macOS re-ducks for as long as a call lasts, so the write repeats; Unduck
-/// Pro's 500 ms stays ahead of it. The same pass reaps caffeinate and starts a
-/// tap macOS had refused.
+/// Short enough that caffeinate's end and a new Accessibility grant show at
+/// once.
 const pass_ms = 500;
 const awake_id = "awake";
 const duck_id = "duck";
@@ -35,9 +34,6 @@ const scroll_key = "scroll";
 const tooltip_bytes_max = 128;
 const duration_count = @typeInfo(caffeinate.Duration).@"enum".field_names.len;
 
-/// What the last pass found of macOS's ducking.
-const Media = enum { loud, ducks, stuck, no_device, no_property, read_only, failed };
-
 pub const Menu = struct {
     app: *nanoui.App,
     keeper: Keeper,
@@ -45,9 +41,8 @@ pub const Menu = struct {
     settings: caffeinate.Settings = .{},
     /// Keep Media Loud, on until turned off.
     ducking: bool = true,
-    guard: duck.Guard = .{},
+    router: duck.Router = undefined,
     reverser: scroll.Reverser = .{},
-    media: Media = .loud,
     /// caffeinate would not start, until it starts or is turned off.
     awake_failed: bool = false,
     tray: ?*nanoui.Tray = null,
@@ -104,36 +99,28 @@ pub const Menu = struct {
             .separator,
             .{ .label = "Quit " ++ app_name, .accelerator = "Cmd+Q", .role = .quit },
         };
+        menu.router = .init(menu, media_changed);
         menu.tray = try menu.app.newTray(.{ .symbol = symbol, .menu = &items });
+        if (menu.ducking) menu.router.turn(true);
         menu.apply();
         // Only macOS can ask for the tap's grant, and one dialog a launch is
         // enough: a switch that is on with nothing behind it is worse.
         if (menu.reverser.enabled and !menu.reverser.running()) scroll.prompt();
     }
 
-    /// Ends what the menu started: the tick, caffeinate, the tap, and the
-    /// exemption, which would outlive all three.
+    /// Ends what the menu started: the tick, caffeinate, and the tap. A route
+    /// ends with the process.
     pub fn stop(menu: *Menu) void {
         menu.tick.stop();
         if (menu.keeper.running()) menu.keeper.stop();
         if (menu.reverser.running()) menu.reverser.stop();
-        _ = menu.guard.release();
     }
 
-    /// One pass: reap caffeinate if it ended on its own, hold the media loud,
-    /// start the tap macOS may have started allowing, and keep the tick only
-    /// while something still needs it.
+    /// One pass: reap caffeinate if it ended on its own, start the tap macOS
+    /// may have started allowing, and keep the tick only while something still
+    /// needs it.
     fn apply(menu: *Menu) void {
         if (menu.keeper.reap()) menu.show_awake();
-        menu.media = if (!menu.ducking) blk: {
-            break :blk if (menu.guard.release()) |_| Media.stuck else .ducks;
-        } else switch (menu.guard.hold()) {
-            .held => .loud,
-            .no_device => .no_device,
-            .no_property => .no_property,
-            .read_only => .read_only,
-            .failed => .failed,
-        };
         if (menu.reverser.enabled and !menu.reverser.running() and scroll.trusted()) {
             _ = menu.reverser.start();
         }
@@ -159,7 +146,8 @@ pub const Menu = struct {
     fn duck_clicked(menu: *Menu, item: *Item) void {
         menu.ducking = item.checked;
         keep_flag(menu.kv, duck_key, menu.ducking);
-        menu.apply();
+        menu.router.turn(menu.ducking);
+        menu.show_tooltip();
     }
 
     fn scroll_clicked(menu: *Menu, item: *Item) void {
@@ -214,14 +202,13 @@ pub const Menu = struct {
     }
 
     fn show_tooltip(menu: *Menu) void {
-        const media: []const u8 = switch (menu.media) {
+        const media: []const u8 = if (!menu.ducking)
+            "ducks"
+        else switch (menu.router.state.load(.acquire)) {
             .loud => "loud",
-            .ducks => "ducks",
-            .stuck => "exemption stuck",
-            .no_device => "no output device",
-            .no_property => "no duck exemption",
-            .read_only => "exemption refused",
-            .failed => "write failed",
+            .not_granted => "needs System Audio Recording",
+            .has_microphone => "ducks on this device",
+            .failed => "ducks, Core Audio refused",
         };
         const pointer: []const u8 = if (!menu.reverser.enabled)
             "mouse as set"
@@ -243,17 +230,18 @@ pub const Menu = struct {
         menu.tray.?.setTooltip(text);
     }
 
-    /// The tick runs while any of the three needs it: caffeinate to notice its
-    /// end, the duck write to repeat, or the tap to come back.
+    /// The tick runs while something is awaited: caffeinate's end, or the grant
+    /// that lets the tap start.
     fn tick_while_needed(menu: *Menu) void {
-        const needed = menu.keeper.running() or menu.ducking or menu.reverser.enabled;
+        const tap_awaited = menu.reverser.enabled and !menu.reverser.running();
+        const needed = menu.keeper.running() or tap_awaited;
         if (!needed) {
             if (menu.tick.running()) menu.tick.stop();
             return;
         }
         if (menu.tick.running()) return;
         if (!menu.tick.start(pass_ms, menu, pass)) {
-            std.log.warn("no timer: media ducks during calls and caffeinate's end goes unseen", .{});
+            std.log.warn("no timer: caffeinate's end and a new grant go unseen", .{});
         }
     }
 };
@@ -285,6 +273,11 @@ fn keep_flag(kv: nanoui.kv.Store, key: []const u8, value: bool) void {
     kv.set(key, if (value) "1" else "0") catch |err| {
         std.log.warn("the {s} switch is kept for this run only: {t}", .{ key, err });
     };
+}
+
+fn media_changed(context: ?*anyopaque) callconv(.c) void {
+    const menu: *Menu = @ptrCast(@alignCast(context.?));
+    menu.show_tooltip();
 }
 
 fn pass(_: *anyopaque, context: ?*anyopaque) callconv(.c) void {

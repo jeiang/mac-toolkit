@@ -2,9 +2,9 @@
 
 mac-toolkit is a macOS menu bar app in Zig 0.17.1 with three utilities behind
 one icon: Keep Awake starts and stops `/usr/bin/caffeinate`, Keep Media Loud
-clears the duck attenuation macOS writes into the output device during a call,
-and Natural Scrolling reverses a mouse wheel while the trackpad keeps the
-system's direction. It draws nothing itself: the menu is
+plays other apps' audio around the duck a call puts on it, and Natural
+Scrolling reverses a mouse wheel while the trackpad keeps the system's
+direction. It draws nothing itself: the menu is
 [nanoui](https://github.com/justrach/nanoui)'s tray, pinned in `build.zig.zon`.
 macOS is the only target: all three utilities are macOS's.
 
@@ -34,19 +34,20 @@ A change to `macos/icon.png` or `macos/AppIcon.icns` must be `git add`ed before
 | File | Role |
 |---|---|
 | `src/main.zig` | Startup: the accessory app, the menu, the run loop |
-| `src/menu.zig` | The one tray icon and its menu, and the tick that passes over all three |
+| `src/menu.zig` | The one tray icon and its menu, and the tick for caffeinate and the event tap |
 | `src/caffeinate.zig` | Flags, durations, the argument vector and the kept settings, with tests |
 | `src/keeper.zig` | The caffeinate process: spawn, stop, and reap when it ends on its own |
-| `src/duck.zig` | Core Audio's duck property: the address, the payload, and the write |
+| `src/duck.zig` | The router: finds a call, taps what else plays on its device, and plays that back unducked |
 | `src/scroll.zig` | The event tap: which events are a wheel, and how their deltas reverse |
 | `src/timer.zig` | A repeating CFRunLoop timer in every mode, so the tick runs while the menu is open |
 | `macos/Info.plist` | The bundle's plist; `LSUIElement` keeps it out of the Dock |
 | `tools/icon.zig` | Draws the app icon from signed distances; `sips` and `iconutil` make the `.icns` |
 
-One tick on the main thread does all the work: it reaps caffeinate, repeats the
-duck write, and starts the event tap once macOS allows it. Nothing runs during
-it that could block, and nothing is written off the main thread, so the Core
-Audio calls, the tap and the tray never race.
+One tick on the main thread reaps caffeinate and starts the event tap once macOS
+allows it. It runs only while one of those is awaited, and nothing in it may
+block. The router works on a serial queue of its own, since a Core Audio call
+can take tens of milliseconds or hang with coreaudiod: only its `turn` and
+`state` are the main thread's, and `copy` is the audio thread's.
 
 `src/duck.zig` and `src/scroll.zig` open with what each undocumented macOS
 interface does and why. Read the header before changing the file, and keep it

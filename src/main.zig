@@ -7,6 +7,10 @@ const nanoui = @import("nanoui");
 const Menu = @import("menu.zig").Menu;
 const app_name = @import("menu.zig").app_name;
 
+/// Static, because the router's queue can still be at work while the process
+/// exits.
+var menu: Menu = undefined;
+
 pub fn main(init: std.process.Init) !void {
     const app = try nanoui.App.create(init, .{
         .name = app_name,
@@ -14,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
         .activation = .accessory,
     });
     defer app.destroy();
-    var menu: Menu = .{ .app = app, .keeper = .{ .io = init.io }, .kv = nanoui.kv.standard() };
+    menu = .{ .app = app, .keeper = .{ .io = init.io }, .kv = nanoui.kv.standard() };
     // caffeinate's `-w` ends it with the app too; this ends it before the app
     // is gone, stops the tick, and takes the tap out of the event stream.
     defer menu.stop();

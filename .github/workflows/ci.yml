@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    # caffeinate, the duck property and the event tap are macOS's; so is
+    # caffeinate, Core Audio's taps and the event tap are macOS's; so is
     # the app.
     runs-on: macos-latest
     timeout-minutes: 30

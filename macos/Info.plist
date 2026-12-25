@@ -20,6 +20,8 @@
 	<string>14.2</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Keep Media Loud plays other apps' audio around the volume cut macOS makes during a call. Nothing is recorded or saved.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>
