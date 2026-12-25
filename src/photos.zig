@@ -19,7 +19,8 @@ const fdwatch = nanoui.fdwatch;
 const program = "/usr/bin/log";
 const service = "com.apple.FTLivePhotoService";
 
-/// The slowest of 81 files that did arrive came 24.4 s after its report.
+/// The slowest of the 85 files that arrived in two recorded evenings came 8.8 s
+/// after its report. A false alarm costs a call, so the limit is far above that.
 const arrival_ms_max = 30 * std.time.ms_per_s;
 const read_bytes_max = 4096;
 /// The words come within the first 200 bytes.
