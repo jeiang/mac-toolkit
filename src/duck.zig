@@ -12,8 +12,15 @@
 //!
 //! Nothing polls. Every device says when a client starts on it and when its
 //! last one stops (`gone`), and only then are the processes looked at. Their
-//! device lists (`pdv#`) say who has a microphone open; `piri` and `piro` say
-//! so too, but coreaudiod works for over a millisecond on each answer.
+//! device lists (`pdv#`) say who records and who plays; `piri` and `piro` say so
+//! too, but coreaudiod works for over a millisecond on each answer.
+//!
+//! What ducks is macOS's voice processor, and it shows. To cancel echo it
+//! listens to the output device (`tapd`), so that device is among its process's
+//! inputs. A game with voice chat of its own has a microphone open and plays,
+//! but listens to no output and ducks nothing. The voice processor leaves the
+//! echo to a Bluetooth microphone that cancels it, and to nobody where a device
+//! has no `tapd`: there, whatever records and plays is taken for a call.
 //!
 //! The aggregate device leaves out `tapautostart`, which holds IO until an app
 //! plays: coreaudiod deadlocked, for every app, when a device changed its
@@ -74,6 +81,9 @@ const property = struct {
     const uid: Address = .of("uid ", "glob");
     const sample_rate: Address = .of("nsrt", "glob");
     const input_streams: Address = .of("stm#", "inpt");
+    const transport: Address = .of("tran", "glob");
+    /// Whether what the device plays is one of its input streams.
+    const output_as_input: Address = .of("tapd", "outp");
     /// Whether any process runs the device.
     const running: Address = .of("gone", "glob");
     const process_inputs: Address = .of("pdv#", "inpt");
@@ -361,10 +371,9 @@ pub const Router = struct {
     }
 };
 
-/// Every process with a microphone open, and the device the first of them that
-/// also plays does so on, which is the one it ducks. Unused callers are zero.
-/// The rate is here because a tap crackles once its device leaves the one it
-/// was made at.
+/// Every process on a call, and the device the first of them ducks. Unused
+/// callers are zero. The rate is here because a tap crackles once its device
+/// leaves the one it was made at.
 const Call = struct {
     device: Object = object_unknown,
     sample_rate: f64 = 0,
@@ -375,14 +384,18 @@ const Call = struct {
         var count: usize = 0;
         var processes: [processes_max]Object = undefined;
         for (read_list(object_system, property.processes, &processes)) |process| {
-            var buffer: [devices_max]Object = undefined;
-            if (read_list(process, property.process_inputs, &buffer).len == 0) continue;
+            var input_buffer: [devices_max]Object = undefined;
+            const inputs = read_list(process, property.process_inputs, &input_buffer);
+            if (inputs.len == 0) continue;
+            var output_buffer: [devices_max]Object = undefined;
+            const outputs = read_list(process, property.process_outputs, &output_buffer);
+            const ducked = for (outputs) |output| {
+                if (ducks(inputs, output)) break output;
+            } else continue;
             if (count == callers_max) break;
             call.callers[count] = process;
             count += 1;
-            if (call.device != object_unknown) continue;
-            const outputs = read_list(process, property.process_outputs, &buffer);
-            if (outputs.len > 0) call.device = outputs[0];
+            if (call.device == object_unknown) call.device = ducked;
         }
         if (call.device == object_unknown) return null;
         var size: u32 = @sizeOf(f64);
@@ -546,6 +559,24 @@ fn copy(
     const count = @min(from.byte_count, to.byte_count);
     @memcpy((to.data orelse return success)[0..count], (from.data orelse return success)[0..count]);
     return success;
+}
+
+/// Whether a process that records from `inputs` ducks `output`, which it plays to.
+fn ducks(inputs: []const Object, output: Object) bool {
+    if (std.mem.findScalar(Object, inputs, output) != null) return true;
+    var value: [1]u32 = undefined;
+    if (read_list(output, property.output_as_input, &value).len == 0) return true;
+    for (inputs) |input| {
+        const transport = read_list(input, property.transport, &value);
+        if (transport.len == 1 and is_bluetooth(transport[0])) return true;
+    }
+    return false;
+}
+
+fn is_bluetooth(transport: u32) bool {
+    const classic = comptime std.mem.readInt(u32, "blue", .big);
+    const low_energy = comptime std.mem.readInt(u32, "blea", .big);
+    return transport == classic or transport == low_energy;
 }
 
 fn microphone_runs() bool {

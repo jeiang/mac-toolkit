@@ -21,7 +21,9 @@ The icon's menu has:
   something else plays, this takes the other apps' audio from before the duck
   (a Core Audio process tap, which mutes them there) and plays it to the same
   device, exempt. The call's own audio is left alone. Without a call nothing is
-  tapped, and nothing polls: Core Audio says when a device starts.
+  tapped, and nothing polls: Core Audio says when a device starts. A call is an
+  app that cancels echo, since that is what ducks: a game or a recorder with the
+  microphone open is not one, unless the microphone is a Bluetooth one.
 - **Natural Scrolling**: a mouse wheel scrolls the classic way while the
   trackpad keeps macOS's natural direction, at the same time. It is an event
   tap that reverses discrete wheel events and leaves the trackpad's continuous
@@ -53,7 +55,7 @@ or muted, media ducks, and the tooltip says so. Keep Awake needs no permissions.
   Options) sends pixel-based events, the same as a trackpad, so it keeps the
   trackpad's direction. A wheel mouse's line-based events are what this
   reverses.
-- Media dips for up to a second when a call starts, or when it starts playing
+- Media dips for about a second when a call starts, or when it starts playing
   during one, and plays about 25 ms late while it is routed.
 - Media still ducks on an output device that is a microphone too, as some USB
   headsets and audio interfaces are: macOS would ask for the microphone before
