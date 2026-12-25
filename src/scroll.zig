@@ -1,327 +1,323 @@
-//! macOS applies one scroll direction to every pointing device. A wheel mouse
-//! sends discrete, line-based scroll events and a trackpad sends continuous,
-//! pixel-based ones (`kCGScrollWheelEventIsContinuous`), so an event tap can
-//! reverse the wheel and leave the trackpad with the direction System Settings
-//! chose.
+//! macOS applies one scroll direction to every pointing device. Before that, its
+//! HID event system runs each mouse's wheel through an acceleration table: how
+//! far to scroll for how fast the wheel turns. A mouse whose table has the same
+//! distances below zero scrolls the other way with macOS's own feel, and the
+//! trackpad, which has a table of its own, keeps the direction System Settings
+//! chose. No event passes through this process, so macOS asks for no permission.
 //!
-//! The tap turns every wheel event around, so it assumes System Settings keeps
-//! Natural Scrolling on for the trackpad: with it off the wheel arrives
-//! already classic, and turning it around would make the mouse natural.
-//! Scroll Reverser reads `NSEvent.isDirectionInvertedFromDevice` to tell; that
-//! is an AppKit property and not a `CGEventField`, so the tap cannot.
+//! None of this is documented. IOHIDFamily's IOHIDPointerScrollFilter.cpp and
+//! IOHIDAccelerationAlgorithm.cpp show how macOS reads a table: when the mouse
+//! connects, and whenever its scroll speed is set. So a table takes effect once
+//! the mouse is set to the speed it already has. It stays with the mouse until
+//! the mouse disconnects, whatever becomes of this process.
 //!
-//! A tap that changes events needs the Accessibility permission; without it
-//! `CGEventTapCreate` returns null and no event is ever seen, so nothing is
-//! left reversed. A mouse that scrolls smoothly, as Apple's and Logitech's do,
-//! sends pixel-based events, which this leaves alone with the trackpad.
+//! The table turns the wheel around, so it assumes System Settings keeps
+//! Natural Scrolling on for the trackpad: with it off the wheel arrives already
+//! classic, and turning it around would make the mouse natural.
 //!
-//! macOS posts `com.apple.tcc.access.changed`, an undocumented Darwin
-//! notification, when it changes a permission of any app's. That is how a new
-//! grant is seen without asking for it over and over.
+//! Apple's mice scroll smoothly, by a table or a curve of their own, and are
+//! left alone with the trackpad.
 const std = @import("std");
 const assert = std.debug.assert;
 const objc = @import("nanoui").objc;
 
-/// `kCGEventScrollWheel`, and the two types a tap reports instead of an event
-/// when macOS has turned it off: it was too slow, or the user asked.
-const event_scroll_wheel: u32 = 22;
-const event_disabled_by_timeout: u32 = 0xffff_fffe;
-const event_disabled_by_user_input: u32 = 0xffff_ffff;
+/// 1 in the table's 16.16 fixed point.
+const one = 1 << 16;
+/// The table holds the scroll speeds from 0 to 1 in this many steps. macOS
+/// interpolates between two speeds from the greater distance to the lesser when
+/// both are below zero, the wrong way round, so System Settings' speeds need to
+/// be in the table themselves, and any other needs close neighbours.
+const speed_steps = 16;
 
-/// `kCGSessionEventTap`: the wheel reaches the tap after macOS has applied the
-/// direction System Settings chose and before any app reads it, so what the tap
-/// negates is what apps scroll by. (`kCGHIDEventTap` is earlier, with the
-/// system's own directional stage after it, where a reversal composes with
-/// something the tap cannot see.) `kCGTailAppendEventTap` adds it behind the
-/// taps already installed, and `kCGEventTapOptionDefault` lets it change the
-/// events it is given.
-const location_session: u32 = 1;
-const placement_tail: u32 = 1;
-const option_default: u32 = 0;
+/// A look at the mice follows one that connects, and another follows by this
+/// long: macOS can have read a mouse's table and not list the mouse yet, and
+/// then nothing tells it of a new one.
+const look_again_ns = std.time.ns_per_s;
+const mice_max = 64;
+const services_max = 1024;
 
-/// `CGEventField` numbers, as CoreGraphics's CGEventTypes.h declares them. The
-/// line count, the fixed-point 16.16 value and the pixel count are separate
-/// fields, and an app reads whichever it knows.
-const field_delta_axis1: u32 = 11;
-const field_delta_axis2: u32 = 12;
-const field_fixed_pt_delta_axis1: u32 = 93;
-const field_fixed_pt_delta_axis2: u32 = 94;
-const field_point_delta_axis1: u32 = 96;
-const field_point_delta_axis2: u32 = 97;
-/// Zero for a wheel's line-based events, nonzero for a trackpad's pixel-based
-/// ones.
-const field_is_continuous: u32 = 88;
+const table_key = "HIDScrollAccelerationTable";
+/// A mouse's scroll speed, and the name of the way a mouse scrolls.
+const speed_key = "HIDMouseScrollAcceleration";
 
-/// An IOHIDEvent's scroll fields, from IOKit's IOHIDEvent.h:
-/// `IOHIDEventFieldBase(kIOHIDEventTypeScroll)` is 6 << 16, plus the axis.
-const hid_field_scroll_x: u32 = 6 << 16;
-const hid_field_scroll_y: u32 = (6 << 16) | 1;
+/// `KERN_SUCCESS`.
+const success: i32 = 0;
 
-const core_graphics = struct {
-    const Callback = *const fn (
-        proxy: *anyopaque,
-        kind: u32,
-        event: ?*anyopaque,
-        context: ?*anyopaque,
-    ) callconv(.c) ?*anyopaque;
-
-    extern "c" fn CGEventTapCreate(
-        location: u32,
-        placement: u32,
-        option: u32,
-        events: u64,
-        callback: Callback,
-        context: ?*anyopaque,
-    ) ?*anyopaque;
-    extern "c" fn CGEventTapEnable(tap: *anyopaque, enable: u8) void;
-    extern "c" fn CGEventCreateScrollWheelEvent2(
-        source: ?*anyopaque,
-        units: u32,
-        wheel_count: u32,
-        wheel1: i32,
-        wheel2: i32,
-        wheel3: i32,
-    ) ?*anyopaque;
-    extern "c" fn CGEventGetIntegerValueField(event: *anyopaque, field: u32) i64;
-    extern "c" fn CGEventSetIntegerValueField(event: *anyopaque, field: u32, value: i64) void;
-    extern "c" fn CGEventGetDoubleValueField(event: *anyopaque, field: u32) f64;
-    extern "c" fn CGEventSetDoubleValueField(event: *anyopaque, field: u32, value: f64) void;
-    /// A Core Graphics SPI: the HID event the window server built this event
-    /// from, or null for an event that had none. Chromium scrolls from it.
-    extern "c" fn CGEventCopyIOHIDEvent(event: *anyopaque) ?*anyopaque;
-    extern "c" fn AXIsProcessTrusted() u8;
-    extern "c" fn AXIsProcessTrustedWithOptions(options: ?*anyopaque) u8;
-    extern "c" const kAXTrustedCheckOptionPrompt: *anyopaque;
+/// How far macOS scrolls for a wheel that turned this fast, at speed 1. At speed
+/// 0 it scrolls as far as the wheel turned. This is `defaultAccelTable`, which
+/// macOS uses for a mouse without a table, and the point at 1 that its other
+/// speed adds.
+const Point = struct { turned: i32, scrolled: i32 };
+const fastest = [_]Point{
+    .{ .turned = 0x0000_713b, .scrolled = 0x0000_6000 },
+    .{ .turned = 0x0001_0000, .scrolled = 0x0002_b395 },
+    .{ .turned = 0x0004_4ec5, .scrolled = 0x0010_8000 },
+    .{ .turned = 0x000c_0000, .scrolled = 0x005f_0000 },
+    .{ .turned = 0x0016_ec4f, .scrolled = 0x008b_0000 },
+    .{ .turned = 0x001d_3b14, .scrolled = 0x0094_8000 },
+    .{ .turned = 0x0022_7627, .scrolled = 0x0096_0000 },
+    .{ .turned = 0x0024_6276, .scrolled = 0x0096_0000 },
+    .{ .turned = 0x0026_0000, .scrolled = 0x0096_0000 },
+    .{ .turned = 0x0028_0000, .scrolled = 0x0096_0000 },
 };
+
+/// The table as macOS reads it: big-endian and without padding. The scale and
+/// the signature are those of macOS's own.
+const Table = extern struct {
+    scale: [4]u8,
+    signature: [4]u8,
+    speed_count: [2]u8,
+    speeds: [speed_steps + 1]Speed,
+
+    const Speed = extern struct {
+        speed: [4]u8,
+        point_count: [2]u8,
+        points: [fastest.len][2][4]u8,
+    };
+
+    /// macOS's distances, or with a `sign` of -1 the same ones the other way.
+    fn init(sign: i32) Table {
+        @setEvalBranchQuota(20_000);
+        var table: Table = .{
+            .scale = big(i32, one / 2),
+            .signature = "@200".*,
+            .speed_count = big(u16, speed_steps + 1),
+            .speeds = undefined,
+        };
+        for (&table.speeds, 0..) |*speed, index| {
+            const step: i32 = @intCast(index);
+            speed.speed = big(i32, @divExact(step * one, speed_steps));
+            speed.point_count = big(u16, fastest.len);
+            for (&speed.points, fastest) |*point, at| {
+                const low = @min(at.turned, at.scrolled);
+                const high = @max(at.turned, at.scrolled);
+                const scrolled = low + @divFloor((high - low) * step, speed_steps);
+                point.* = .{ big(i32, at.turned), big(i32, sign * scrolled) };
+            }
+        }
+        return table;
+    }
+};
+
+const reversed: Table = .init(-1);
+const as_set: Table = .init(1);
+
+fn big(comptime Int: type, value: Int) [@sizeOf(Int)]u8 {
+    var bytes: [@sizeOf(Int)]u8 = undefined;
+    std.mem.writeInt(Int, &bytes, value, .big);
+    return bytes;
+}
 
 const iokit = struct {
-    extern "c" fn IOHIDEventGetFloatValue(event: *anyopaque, field: u32) f64;
-    extern "c" fn IOHIDEventSetFloatValue(event: *anyopaque, field: u32, value: f64) void;
-};
+    /// Zero is none.
+    const Object = u32;
+    const Arrived = *const fn (context: ?*anyopaque, arrivals: Object) callconv(.c) void;
 
-const core_foundation = struct {
-    extern "c" fn CFMachPortCreateRunLoopSource(
-        allocator: ?*anyopaque,
+    extern "c" fn IONotificationPortCreate(main_port: u32) ?*anyopaque;
+    extern "c" fn IONotificationPortSetDispatchQueue(
         port: *anyopaque,
-        order: isize,
-    ) *anyopaque;
-    extern "c" fn CFRunLoopAddSource(loop: *anyopaque, source: *anyopaque, mode: *anyopaque) void;
-    extern "c" fn CFRunLoopRemoveSource(loop: *anyopaque, source: *anyopaque, mode: *anyopaque) void;
-    extern "c" fn CFRunLoopGetMain() *anyopaque;
-    extern "c" fn CFRelease(object: *anyopaque) void;
-    extern "c" fn CFDictionaryCreate(
+        queue: objc.dispatch_queue_t,
+    ) void;
+    /// The dictionary is the caller's, and the two calls that match take it.
+    extern "c" fn IOServiceMatching(class: [*:0]const u8) ?objc.Object;
+    extern "c" fn IOServiceAddMatchingNotification(
+        port: *anyopaque,
+        kind: [*:0]const u8,
+        matching: ?objc.Object,
+        arrived: Arrived,
+        context: ?*anyopaque,
+        arrivals: *Object,
+    ) i32;
+    extern "c" fn IOServiceGetMatchingServices(
+        main_port: u32,
+        matching: ?objc.Object,
+        services: *Object,
+    ) i32;
+    extern "c" fn IOIteratorNext(iterator: Object) Object;
+    extern "c" fn IOObjectRelease(object: Object) i32;
+    extern "c" fn IORegistryEntryGetRegistryEntryID(entry: Object, id: *u64) i32;
+    extern "c" fn IORegistryEntryCreateCFProperty(
+        entry: Object,
+        key: objc.Object,
         allocator: ?*anyopaque,
-        keys: [*]const ?*const anyopaque,
-        values: [*]const ?*const anyopaque,
-        count: isize,
-        key_callbacks: ?*const anyopaque,
-        value_callbacks: ?*const anyopaque,
-    ) ?*anyopaque;
-    extern "c" const kCFRunLoopCommonModes: *anyopaque;
-    extern "c" const kCFBooleanTrue: *anyopaque;
-    extern "c" const kCFTypeDictionaryKeyCallBacks: anyopaque;
-    extern "c" const kCFTypeDictionaryValueCallBacks: anyopaque;
+        options: u32,
+    ) ?objc.Object;
+    extern "c" fn IORegistryEntrySetCFProperty(
+        entry: Object,
+        key: objc.Object,
+        value: objc.Object,
+    ) i32;
+    extern "c" fn IOHIDEventSystemClientCreateSimpleClient(allocator: ?*anyopaque) ?objc.Object;
+    extern "c" fn IOHIDEventSystemClientCopyServices(client: objc.Object) ?objc.Object;
+    extern "c" fn IOHIDServiceClientGetRegistryID(service: objc.Object) ?objc.Object;
+    extern "c" fn IOHIDServiceClientCopyProperty(
+        service: objc.Object,
+        key: objc.Object,
+    ) ?objc.Object;
+    extern "c" fn IOHIDServiceClientSetProperty(
+        service: objc.Object,
+        key: objc.Object,
+        value: objc.Object,
+    ) u8;
 };
 
-/// Whether macOS lets this process change input events. A tap that only
-/// listens needs nothing; this one changes the wheel, so it does.
-pub fn trusted() bool {
-    return core_graphics.AXIsProcessTrusted() != 0;
-}
-
-/// Asks macOS to show the Accessibility prompt, which also lists this app in
-/// System Settings for the user to grant.
-pub fn prompt() void {
-    const keys = [_]?*const anyopaque{core_graphics.kAXTrustedCheckOptionPrompt};
-    const values = [_]?*const anyopaque{core_foundation.kCFBooleanTrue};
-    const dictionary = core_foundation.CFDictionaryCreate(
-        null,
-        &keys,
-        &values,
-        keys.len,
-        &core_foundation.kCFTypeDictionaryKeyCallBacks,
-        &core_foundation.kCFTypeDictionaryValueCallBacks,
-    ) orelse return;
-    _ = core_graphics.AXIsProcessTrustedWithOptions(dictionary);
-    core_foundation.CFRelease(dictionary);
-}
-
-const PermissionBlock = objc.Block(anyopaque, &.{c_int});
-
-extern "c" fn notify_register_dispatch(
-    name: [*:0]const u8,
-    token: *c_int,
-    queue: objc.dispatch_queue_t,
-    block: *const PermissionBlock,
-) u32;
-
-/// Calls `changed` on the main thread, from now on, when a permission of any
-/// app's has changed: `trusted` may have a new answer.
-pub fn watch_permissions(
-    context: *anyopaque,
-    comptime changed: fn (context: *anyopaque, token: c_int) void,
-) void {
-    const block: PermissionBlock = .init(context, changed);
-    var token: c_int = undefined;
-    const queue = objc.mainQueue();
-    const status = notify_register_dispatch("com.apple.tcc.access.changed", &token, queue, &block);
-    if (status != 0) std.log.warn("a new Accessibility grant goes unseen: {d}", .{status});
-}
-
-/// The tap, and whether it reverses the wheel. Kept between launches.
+/// Reverses the wheel of every mouse, now and as each connects.
 pub const Reverser = struct {
-    tap: ?*anyopaque = null,
-    source: ?*anyopaque = null,
-    enabled: bool = true,
+    enabled: bool,
+    /// macOS did not take the table for a mouse.
+    refused: bool = false,
+    /// Called on the main thread when `refused` has changed.
+    changed: *const fn (context: ?*anyopaque) callconv(.c) void,
+    changed_context: ?*anyopaque,
+    arrivals: iokit.Object = 0,
 
-    pub fn running(reverser: *const Reverser) bool {
-        assert(reverser.tap == null or reverser.source != null);
-        return reverser.tap != null;
+    /// Reverses the mice that are here, and watches for others from now on. The
+    /// reverser must not move from here on.
+    pub fn start(reverser: *Reverser) void {
+        assert(reverser.arrivals == 0);
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const port = iokit.IONotificationPortCreate(0) orelse return reverser.show(false);
+        iokit.IONotificationPortSetDispatchQueue(port, objc.mainQueue());
+        const status = iokit.IOServiceAddMatchingNotification(
+            port,
+            "IOServiceMatched",
+            wheel_mice(),
+            arrived,
+            reverser,
+            &reverser.arrivals,
+        );
+        if (status != success) return reverser.show(false);
+        arrived(reverser, reverser.arrivals);
     }
 
-    /// Starts reversing the wheel; false when macOS refused the tap, which is
-    /// what a process without the Accessibility permission gets.
-    pub fn start(reverser: *Reverser) bool {
-        assert(reverser.tap == null);
-        const tap = core_graphics.CGEventTapCreate(
-            location_session,
-            placement_tail,
-            option_default,
-            @as(u64, 1) << @intCast(event_scroll_wheel),
-            callback,
-            reverser,
-        ) orelse return false;
-        const source = core_foundation.CFMachPortCreateRunLoopSource(null, tap, 0);
-        core_foundation.CFRunLoopAddSource(
-            core_foundation.CFRunLoopGetMain(),
-            source,
-            core_foundation.kCFRunLoopCommonModes,
-        );
-        reverser.tap = tap;
-        reverser.source = source;
+    /// Turns the switch, for the mice that are here and those to come.
+    pub fn turn(reverser: *Reverser, on: bool) void {
+        reverser.enabled = on;
+        const taken = give_all(if (on) &reversed else &as_set);
+        reverser.show(taken or !on);
+    }
+
+    /// Gives the wheel back to macOS.
+    pub fn stop(reverser: *Reverser) void {
+        if (!reverser.enabled) return;
+        if (!give_all(&as_set)) std.log.warn("a mouse stays reversed until it reconnects", .{});
+    }
+
+    fn arrived(context: ?*anyopaque, arrivals: iokit.Object) callconv(.c) void {
+        const reverser: *Reverser = @ptrCast(@alignCast(context.?));
+        // macOS tells of the next mouse only once these are off the list.
+        for (0..mice_max) |_| {
+            const mouse = iokit.IOIteratorNext(arrivals);
+            if (mouse == 0) break;
+            _ = iokit.IOObjectRelease(mouse);
+        }
+        look(reverser);
+        objc.dispatchAfter(look_again_ns, reverser, look);
+    }
+
+    fn look(context: ?*anyopaque) callconv(.c) void {
+        const reverser: *Reverser = @ptrCast(@alignCast(context.?));
+        if (reverser.enabled) reverser.show(give_all(&reversed));
+    }
+
+    fn show(reverser: *Reverser, taken: bool) void {
+        if (reverser.refused == !taken) return;
+        reverser.refused = !taken;
+        reverser.changed(reverser.changed_context);
+    }
+};
+
+/// What matches the services that scroll the way a mouse does.
+fn wheel_mice() ?objc.Object {
+    const matching = iokit.IOServiceMatching("IOHIDEventService") orelse return null;
+    const scrolls_as_mouse = objc.msg(
+        objc.Object,
+        objc.class("NSDictionary"),
+        "dictionaryWithObject:forKey:",
+        .{ objc.nsString(speed_key), objc.nsString("HIDScrollAccelerationType") },
+    );
+    objc.msg(
+        void,
+        matching,
+        "setObject:forKey:",
+        .{ scrolls_as_mouse, objc.nsString("IOPropertyMatch") },
+    );
+    return matching;
+}
+
+/// Gives every mouse the table. False when macOS did not take it for one.
+fn give_all(table: *const Table) bool {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    var mice: iokit.Object = 0;
+    const status = iokit.IOServiceGetMatchingServices(0, wheel_mice(), &mice);
+    if (status != success) return false;
+    defer _ = iokit.IOObjectRelease(mice);
+    var taken = true;
+    for (0..mice_max) |_| {
+        const mouse = iokit.IOIteratorNext(mice);
+        if (mouse == 0) break;
+        defer _ = iokit.IOObjectRelease(mouse);
+        taken = give(mouse, table) and taken;
+    }
+    return taken;
+}
+
+fn give(mouse: iokit.Object, table: *const Table) bool {
+    assert(mouse != 0);
+    const key = objc.nsString(table_key);
+    if (iokit.IORegistryEntryCreateCFProperty(mouse, key, null, 0)) |own| {
+        // One of Apple's. What is written below is kept apart from this.
+        objc.release(own);
         return true;
     }
-
-    /// Stops the tap. Every event it saw has been passed on already, so there
-    /// is nothing to put back.
-    pub fn stop(reverser: *Reverser) void {
-        assert(reverser.running());
-        const tap = reverser.tap.?;
-        const source = reverser.source.?;
-        core_foundation.CFRunLoopRemoveSource(
-            core_foundation.CFRunLoopGetMain(),
-            source,
-            core_foundation.kCFRunLoopCommonModes,
-        );
-        core_graphics.CGEventTapEnable(tap, 0);
-        core_foundation.CFRelease(source);
-        core_foundation.CFRelease(tap);
-        reverser.tap = null;
-        reverser.source = null;
-    }
-};
-
-fn callback(
-    proxy: *anyopaque,
-    kind: u32,
-    event: ?*anyopaque,
-    context: ?*anyopaque,
-) callconv(.c) ?*anyopaque {
-    _ = proxy;
-    const reverser: *Reverser = @ptrCast(@alignCast(context.?));
-    const passed = event.?;
-    switch (kind) {
-        event_disabled_by_timeout, event_disabled_by_user_input => {
-            // macOS turns a slow tap off; it is still ours, and it works again
-            // once it is enabled.
-            core_graphics.CGEventTapEnable(reverser.tap.?, 1);
-        },
-        event_scroll_wheel => {
-            if (reverser.enabled and is_wheel(passed)) reverse(passed);
-        },
-        else => {},
-    }
-    return passed;
+    const data = objc.msg(
+        objc.Object,
+        objc.class("NSData"),
+        "dataWithBytes:length:",
+        .{ @as(*const anyopaque, table), @as(objc.NSUInteger, @sizeOf(Table)) },
+    );
+    if (iokit.IORegistryEntrySetCFProperty(mouse, key, data) != success) return false;
+    var id: u64 = 0;
+    if (iokit.IORegistryEntryGetRegistryEntryID(mouse, &id) != success) return false;
+    return apply(id);
 }
 
-/// Whether the event came from a wheel rather than a trackpad or a mouse that
-/// scrolls smoothly, which sends pixel-based events.
-fn is_wheel(event: *anyopaque) bool {
-    return core_graphics.CGEventGetIntegerValueField(event, field_is_continuous) == 0;
-}
-
-/// Turns the event's scroll, in every unit it carries. macOS recomputes the
-/// pixel and fixed-point deltas from the line delta whenever it is set, with
-/// accelerations of its own, so they are written after it, each reversed from
-/// the value the event arrived with: reversing the line delta alone would
-/// change how far a step scrolls, not just which way.
-fn reverse(event: *anyopaque) void {
-    const delta1 = core_graphics.CGEventGetIntegerValueField(event, field_delta_axis1);
-    const delta2 = core_graphics.CGEventGetIntegerValueField(event, field_delta_axis2);
-    const fixed1 = core_graphics.CGEventGetDoubleValueField(event, field_fixed_pt_delta_axis1);
-    const fixed2 = core_graphics.CGEventGetDoubleValueField(event, field_fixed_pt_delta_axis2);
-    const point1 = core_graphics.CGEventGetIntegerValueField(event, field_point_delta_axis1);
-    const point2 = core_graphics.CGEventGetIntegerValueField(event, field_point_delta_axis2);
-    core_graphics.CGEventSetIntegerValueField(event, field_delta_axis1, -delta1);
-    core_graphics.CGEventSetDoubleValueField(event, field_fixed_pt_delta_axis1, -fixed1);
-    core_graphics.CGEventSetIntegerValueField(event, field_point_delta_axis1, -point1);
-    core_graphics.CGEventSetIntegerValueField(event, field_delta_axis2, -delta2);
-    core_graphics.CGEventSetDoubleValueField(event, field_fixed_pt_delta_axis2, -fixed2);
-    core_graphics.CGEventSetIntegerValueField(event, field_point_delta_axis2, -point2);
-    const hid = core_graphics.CGEventCopyIOHIDEvent(event) orelse return;
-    defer core_foundation.CFRelease(hid);
-    const hid_x = iokit.IOHIDEventGetFloatValue(hid, hid_field_scroll_x);
-    const hid_y = iokit.IOHIDEventGetFloatValue(hid, hid_field_scroll_y);
-    iokit.IOHIDEventSetFloatValue(hid, hid_field_scroll_x, -hid_x);
-    iokit.IOHIDEventSetFloatValue(hid, hid_field_scroll_y, -hid_y);
+/// Has macOS read the table of the mouse with this registry identifier.
+fn apply(id: u64) bool {
+    const client = iokit.IOHIDEventSystemClientCreateSimpleClient(null) orelse return false;
+    defer objc.release(client);
+    const services = iokit.IOHIDEventSystemClientCopyServices(client) orelse return false;
+    defer objc.release(services);
+    const count = objc.msg(objc.NSUInteger, services, "count", .{});
+    for (0..@min(count, services_max)) |index| {
+        const service = objc.msg(objc.Object, services, "objectAtIndex:", .{index});
+        const service_id = iokit.IOHIDServiceClientGetRegistryID(service) orelse continue;
+        if (objc.msg(u64, service_id, "unsignedLongLongValue", .{}) != id) continue;
+        const key = objc.nsString(speed_key);
+        const speed = iokit.IOHIDServiceClientCopyProperty(service, key) orelse return false;
+        defer objc.release(speed);
+        // Below zero, scroll acceleration is off and macOS reads no table.
+        if (objc.msg(c_int, speed, "intValue", .{}) < 0) return false;
+        return iokit.IOHIDServiceClientSetProperty(service, key, speed) != 0;
+    }
+    // macOS has yet to take the mouse in, and reads the table when it does.
+    return true;
 }
 
 const testing = std.testing;
 
-/// A scroll event as the system makes one, for the tests: the units are
-/// CGScrollEventUnit's line, 1, or pixel, 0.
-fn make_event(units: u32, wheel1: i32, wheel2: i32) ?*anyopaque {
-    return core_graphics.CGEventCreateScrollWheelEvent2(null, units, 2, wheel1, wheel2, 0);
-}
-
-test "the fields are the numbers CGEventTypes.h gives them" {
-    try testing.expectEqual(@as(u32, 88), field_is_continuous);
-    try testing.expectEqual(@as(u32, 0x60000), hid_field_scroll_x);
-    try testing.expectEqual(@as(u32, 0x60001), hid_field_scroll_y);
-}
-
-test "the tap asks for wheel events and nothing else" {
-    const mask = @as(u64, 1) << @intCast(event_scroll_wheel);
-    try testing.expectEqual(@as(u32, 22), event_scroll_wheel);
-    try testing.expectEqual(@as(u64, 0x40_0000), mask);
-}
-
-test "a wheel's event is discrete, a trackpad's is continuous" {
-    const wheel = make_event(1, 3, 0) orelse return error.NoEvent;
-    defer core_foundation.CFRelease(wheel);
-    try testing.expect(is_wheel(wheel));
-    const smooth = make_event(0, 3, 0) orelse return error.NoEvent;
-    defer core_foundation.CFRelease(smooth);
-    try testing.expect(!is_wheel(smooth));
-}
-
-test "reversing a wheel turns every delta it carries, on both axes" {
-    const event = make_event(1, 3, -5) orelse return error.NoEvent;
-    defer core_foundation.CFRelease(event);
-    reverse(event);
-    try testing.expectEqual(@as(i64, -3), field_int(event, field_delta_axis1));
-    try testing.expectEqual(@as(i64, 5), field_int(event, field_delta_axis2));
-    try testing.expectEqual(@as(f64, -3.0), field_double(event, field_fixed_pt_delta_axis1));
-    try testing.expectEqual(@as(f64, 5.0), field_double(event, field_fixed_pt_delta_axis2));
-    // Ten pixels to the line, and they still are.
-    try testing.expectEqual(@as(i64, -30), field_int(event, field_point_delta_axis1));
-    try testing.expectEqual(@as(i64, 50), field_int(event, field_point_delta_axis2));
-}
-
-fn field_int(event: *anyopaque, field: u32) i64 {
-    return core_graphics.CGEventGetIntegerValueField(event, field);
-}
-
-fn field_double(event: *anyopaque, field: u32) f64 {
-    return core_graphics.CGEventGetDoubleValueField(event, field);
+test "the table scrolls macOS's distances the other way" {
+    // At macOS's default speed, 5/16, a wheel that turned 12 scrolls 37.9375.
+    const default = reversed.speeds[5];
+    try testing.expectEqual(big(i32, 0x5000), default.speed);
+    try testing.expectEqual([2][4]u8{ big(i32, 12 * one), big(i32, -0x25_f000) }, default.points[3]);
+    for (reversed.speeds, as_set.speeds) |away, back| {
+        for (away.points, back.points) |there, here| {
+            try testing.expectEqual(here[0], there[0]);
+            const scrolled = std.mem.readInt(i32, &here[1], .big);
+            try testing.expectEqual(-scrolled, std.mem.readInt(i32, &there[1], .big));
+        }
+    }
 }

@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     defer app.destroy();
     menu = .{ .app = app, .keeper = .{ .io = init.io }, .kv = nanoui.kv.standard() };
     // caffeinate's `-w` ends it with the app too; this ends it before the app
-    // is gone, and takes the tap out of the event stream.
+    // is gone, and gives the mouse back to macOS.
     defer menu.stop();
     try menu.start();
     try app.run();

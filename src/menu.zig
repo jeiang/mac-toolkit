@@ -5,7 +5,7 @@
 //! trackpad with the direction System Settings chose. In a call, a notification
 //! says when FaceTime's photos stop arriving.
 //!
-//! Nothing here polls: caffeinate's end, a call and a changed permission are
+//! Nothing here polls: caffeinate's end, a call and a mouse that connects are
 //! events.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -45,7 +45,7 @@ pub const Menu = struct {
     router: duck.Router = undefined,
     watcher: photos.Watcher = undefined,
     notifier: Notifier = undefined,
-    reverser: scroll.Reverser = .{},
+    reverser: scroll.Reverser = undefined,
     /// caffeinate would not start, until it starts or is turned off.
     awake_failed: bool = false,
     tray: ?*nanoui.Tray = null,
@@ -55,7 +55,11 @@ pub const Menu = struct {
         assert(menu.tray == null);
         menu.settings = load_settings(menu.kv);
         menu.ducking = load_flag(menu.kv, duck_key, true);
-        menu.reverser.enabled = load_flag(menu.kv, scroll_key, true);
+        menu.reverser = .{
+            .enabled = load_flag(menu.kv, scroll_key, true),
+            .changed = state_changed,
+            .changed_context = menu,
+        };
         var flags: [caffeinate.flag_count]MenuItem = undefined;
         for (std.enums.values(caffeinate.Flag), &flags) |flag, *item| item.* = .{
             .label = flag.label(),
@@ -103,31 +107,20 @@ pub const Menu = struct {
         };
         menu.router = .init(menu, router_changed);
         menu.watcher = .{ .io = menu.app.io, .changed = photos_changed, .changed_context = menu };
-        menu.notifier = .{ .changed = notifier_changed, .changed_context = menu };
+        menu.notifier = .{ .changed = state_changed, .changed_context = menu };
         menu.tray = try menu.app.newTray(.{ .symbol = symbol, .menu = &items });
         menu.notifier.start();
         if (menu.ducking) menu.router.turn(true);
-        scroll.watch_permissions(menu, permission_changed);
-        menu.start_allowed_tap();
-        // Only macOS can ask for the tap's grant, and one dialog a launch is
-        // enough: a switch that is on with nothing behind it is worse.
-        if (menu.reverser.enabled and !menu.reverser.running()) scroll.prompt();
+        menu.reverser.start();
+        menu.show_tooltip();
     }
 
-    /// Ends what the menu started: caffeinate, the photos' log and the tap. A route
-    /// ends with the process.
+    /// Ends what the menu started: caffeinate, the photos' log and the mouse's
+    /// reversal. A route ends with the process.
     pub fn stop(menu: *Menu) void {
         if (menu.keeper.running()) menu.keeper.stop();
         menu.watcher.follow(false);
-        if (menu.reverser.running()) menu.reverser.stop();
-    }
-
-    /// Starts the tap if it is wanted and macOS allows it.
-    fn start_allowed_tap(menu: *Menu) void {
-        if (menu.reverser.enabled and !menu.reverser.running() and scroll.trusted()) {
-            _ = menu.reverser.start();
-        }
-        menu.show_tooltip();
+        menu.reverser.stop();
     }
 
     fn awake_clicked(menu: *Menu, item: *Item) void {
@@ -153,15 +146,9 @@ pub const Menu = struct {
     }
 
     fn scroll_clicked(menu: *Menu, item: *Item) void {
-        menu.reverser.enabled = item.checked;
+        menu.reverser.turn(item.checked);
         keep_flag(menu.kv, scroll_key, menu.reverser.enabled);
-        if (!menu.reverser.enabled) {
-            if (menu.reverser.running()) menu.reverser.stop();
-        } else if (!scroll.trusted()) {
-            // The tap starts once the grant is given.
-            scroll.prompt();
-        }
-        menu.start_allowed_tap();
+        menu.show_tooltip();
     }
 
     fn settings_changed(menu: *Menu) void {
@@ -212,10 +199,10 @@ pub const Menu = struct {
         };
         const pointer: []const u8 = if (!menu.reverser.enabled)
             "mouse as set"
-        else if (menu.reverser.running())
-            "mouse reversed"
+        else if (menu.reverser.refused)
+            "mouse would not reverse"
         else
-            "mouse needs Accessibility";
+            "mouse reversed";
         const awake: []const u8 = if (menu.awake_failed)
             "caffeinate did not start"
         else if (menu.keeper.running())
@@ -285,7 +272,7 @@ fn photos_changed(context: ?*anyopaque) callconv(.c) void {
     menu.show_tooltip();
 }
 
-fn notifier_changed(context: ?*anyopaque) callconv(.c) void {
+fn state_changed(context: ?*anyopaque) callconv(.c) void {
     const menu: *Menu = @ptrCast(@alignCast(context.?));
     menu.show_tooltip();
 }
@@ -294,11 +281,6 @@ fn caffeinate_ended(context: ?*anyopaque) callconv(.c) void {
     const menu: *Menu = @ptrCast(@alignCast(context.?));
     assert(menu.keeper.running());
     menu.stop_caffeinate();
-}
-
-fn permission_changed(context: *anyopaque, _: c_int) void {
-    const menu: *Menu = @ptrCast(@alignCast(context));
-    menu.start_allowed_tap();
 }
 
 const testing = std.testing;

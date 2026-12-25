@@ -25,8 +25,13 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 
 - **Keep Media Loud** needs the System Audio Recording permission, which macOS
   asks for once per build.
+- **Natural Scrolling** needs no permission, and macOS 27.3 has nothing to show
+  for it in the menu bar. It gives each mouse macOS's own scroll table with the
+  distances turned around, instead of changing every wheel event in an event
+  tap. mac-toolkit can come off the list in System Settings → Privacy & Security
+  → System & App Protection Override, or Accessibility on macOS 26 and earlier.
 - Nothing wakes the app on a timer: Core Audio's events, caffeinate's end and a
-  new Accessibility grant replace the pass that ran twice a second.
+  mouse that connects replace the pass that ran twice a second.
 - **Keep Awake** lets the screen sleep unless **Prevent Display Sleep** is
   checked: only `-i` starts checked. Options already chosen are kept.
 - The menu bar icon is a cup while **Keep Awake** is on.

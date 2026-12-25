@@ -41,16 +41,16 @@ A change to `macos/icon.png` or `macos/AppIcon.icns` must be `git add`ed before
 | `src/duck.zig` | The router: finds a call, taps what else plays on its device, and plays that back unducked |
 | `src/photos.zig` | The photo alarm: reads macOS's log in a call, and matches photos taken to files arrived |
 | `src/notify.zig` | Notification Center: the permission and the post |
-| `src/scroll.zig` | The event tap: which events are a wheel, and how their deltas reverse |
+| `src/scroll.zig` | The mouse's scroll table: macOS's distances turned around, which mice get it, and when macOS reads it |
 | `macos/Info.plist` | The bundle's plist; `LSUIElement` keeps it out of the Dock |
 | `tools/icon.zig` | Draws the app icon from signed distances; `sips` and `iconutil` make the `.icns` |
 
-Nothing polls: caffeinate's end, a changed permission, a line in the log and an
+Nothing polls: caffeinate's end, a mouse that connects, a line in the log and an
 audio device's start or stop are all events. Nothing on the main thread may
-block, because every scroll waits there for the event tap. So the router works
-on a serial queue of its own, since a Core Audio call can take tens of
-milliseconds or hang with coreaudiod: only its `turn`, `state` and `calling` are
-the main thread's, and `copy` is the audio thread's.
+block, because the menu is there. So the router works on a serial queue of its
+own, since a Core Audio call can take tens of milliseconds or hang with
+coreaudiod: only its `turn`, `state` and `calling` are the main thread's, and
+`copy` is the audio thread's.
 
 `src/duck.zig`, `src/photos.zig` and `src/scroll.zig` open with what each
 undocumented macOS interface does and why. Read the header before changing the
