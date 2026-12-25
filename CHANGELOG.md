@@ -20,6 +20,8 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
   asks for once per build.
 - Nothing wakes the app on a timer: Core Audio's events, caffeinate's end and a
   new Accessibility grant replace the pass that ran twice a second.
+- **Keep Awake** lets the screen sleep unless **Prevent Display Sleep** is
+  checked: only `-i` starts checked. Options already chosen are kept.
 
 ## [0.1.1] - 2026-11-26
 

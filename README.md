@@ -10,11 +10,12 @@ The icon's menu has:
 - **Keep Awake**: starts or stops `/usr/bin/caffeinate`.
   **Keep Awake Options** holds the assertion flags (`-d` display sleep, `-i`
   idle sleep, `-m` disk idle sleep, `-s` system sleep on AC power, `-u` user
-  active; with none checked caffeinate prevents idle sleep, as `-i` does, and
-  `-d` and `-i` start checked) and the duration (`-t`: indefinitely, or 15
-  minutes to 8 hours). A change while caffeinate runs restarts it. caffeinate
-  always gets `-w <pid>`, so it ends with the app. The flags and the duration
-  are kept between launches; caffeinate starts only from the menu.
+  active; with none checked caffeinate prevents idle sleep, as `-i` does) and
+  the duration (`-t`: indefinitely, or 15 minutes to 8 hours). Only `-i` starts
+  checked: the Mac stays awake and the screen still sleeps. A change while
+  caffeinate runs restarts it. caffeinate always gets `-w <pid>`, so it ends
+  with the app. The flags and the duration are kept between launches;
+  caffeinate starts only from the menu.
 - **Keep Media Loud**: holds media at the volume you set while macOS ducks it
   for a call. The duck turns down every app on the call's output device but the
   call itself, and an app can lift it only for itself. So while a call runs and
