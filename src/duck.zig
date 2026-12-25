@@ -31,8 +31,8 @@
 //! an IOProc, whether or not that reads it, and this app is not to have it.
 //!
 //! Core Audio can hold its caller for tens of milliseconds, and for good if
-//! coreaudiod hangs, so all of this runs on a queue of its own: the wheel's tap
-//! is on the main thread.
+//! coreaudiod hangs, so all of this runs on a queue of its own: the menu is on
+//! the main thread.
 const std = @import("std");
 const assert = std.debug.assert;
 const objc = @import("nanoui").objc;

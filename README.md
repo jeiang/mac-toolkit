@@ -27,9 +27,10 @@ The icon's menu has:
   app that cancels echo, since that is what ducks: a game or a recorder with the
   microphone open is not one, unless the microphone is a Bluetooth one.
 - **Natural Scrolling**: a mouse wheel scrolls the classic way while the
-  trackpad keeps macOS's natural direction, at the same time. It is an event
-  tap that reverses discrete wheel events and leaves the trackpad's continuous
-  ones alone, so System Settings' one direction still applies to each.
+  trackpad keeps macOS's natural direction, at the same time. It hands each
+  mouse macOS's own scroll table with the distances turned around, so the wheel
+  keeps macOS's feel and no event passes through the app. A mouse keeps the
+  table until it disconnects or the app quits.
 
 The **photo alarm** has no switch. In a long FaceTime call the Live Photos you
 take can stop arriving: the other phone takes the photo and says so, the file
@@ -39,23 +40,20 @@ the next call (a call that changes its audio device can count as one). It runs
 while Keep Media Loud is on, which is what notices a call.
 
 The tooltip says what all three are doing: `awake · media loud · mouse
-reversed`, or `asleep · media ducks · mouse needs Accessibility`. It ends with
+reversed`, or `asleep · media ducks · mouse as set`. It ends with
 `photos not arriving` after the alarm, and `photos unwatched` when macOS's log
 cannot be read in a call.
 
 ## Permissions
 
-Natural Scrolling needs **Accessibility** (System Settings → Privacy & Security
-→ Accessibility): a tap that changes input events is not allowed without it.
-Grant it once per build; an unsigned rebuild is a new app to macOS. When the
-grant is missing the tap is never created, so nothing is left reversed, and the
-menu says so.
+Keep Awake and Natural Scrolling need no permissions.
 
 Keep Media Loud needs **System Audio Recording** (System Settings → Privacy &
-Security → Screen & System Audio Recording), also once per build: taking other
-apps' audio counts as recording it. Nothing is saved or sent. macOS shows its
-recording indicator while audio is routed. Without the grant nothing is tapped
-or muted, media ducks, and the tooltip says so. Keep Awake needs no permissions.
+Security → Screen & System Audio Recording): taking other apps' audio counts as
+recording it. Grant it once per build; an unsigned rebuild is a new app to
+macOS. Nothing is saved or sent. macOS shows its recording indicator while audio
+is routed. Without the grant nothing is tapped or muted, media ducks, and the
+tooltip says so.
 
 The photo alarm needs **Notifications**, which macOS asks for at the first
 launch. The tooltip says when they are off, as of the launch or the last call's
@@ -67,10 +65,12 @@ photo is taken and when its file comes. No name and no picture is in it.
 - Natural Scrolling assumes System Settings keeps **Natural Scrolling** on for
   the trackpad: it turns the wheel around. With the setting off, a wheel
   already arrives classic and would come out natural.
-- A mouse that scrolls smoothly (Apple's Magic Mouse, Logitech's with Logi
-  Options) sends pixel-based events, the same as a trackpad, so it keeps the
-  trackpad's direction. A wheel mouse's line-based events are what this
-  reverses.
+- Apple's mice scroll smoothly, by a table or a curve of their own, and keep the
+  trackpad's direction. So does scrolling that another program posts for a
+  mouse, as Logi Options does to smooth it.
+- With scroll acceleration off (`com.apple.scrollwheel.scaling` below zero)
+  macOS reads no scroll table. The wheel keeps the trackpad's direction, and the
+  tooltip says `mouse would not reverse`.
 - Media dips for about a second when a call starts, or when it starts playing
   during one, and plays about 25 ms late while it is routed.
 - Media still ducks on an output device that is a microphone too, as some USB
@@ -79,8 +79,9 @@ photo is taken and when its file comes. No name and no picture is in it.
   A Bluetooth headset's microphone is a device of its own to macOS.
 - The photo alarm covers the photos you take, not the ones taken of you.
 - The duck exemption (`'nodk'`), the calls that read and ask for the System
-  Audio Recording grant, and the words FaceTime logs are undocumented. If a macOS
-  update changes those words, the photo alarm stays silent.
+  Audio Recording grant, the scroll table and the words FaceTime logs are
+  undocumented. If a macOS update changes those words, the photo alarm stays
+  silent.
 - macOS 14.2 or newer, as process taps are. No microphone access, no kernel
   extension, no virtual audio device.
 
@@ -97,8 +98,8 @@ With Nix: `nix build`, then `result/Applications/mac-toolkit.app`.
 nix develop -c zig build run    # from the menu bar, until you quit it
 nix develop -c zig build app    # zig-out/mac-toolkit.app
 nix develop -c zig build test   # the caffeinate command line, the kept settings,
-                                # the audio copy, the photo log, and a reversed
-                                # wheel event
+                                # the audio copy, the photo log, and the
+                                # mouse's scroll table
 nix develop -c zig build icon   # redraws macos/icon.png and macos/AppIcon.icns
 nix build                       # result/Applications/mac-toolkit.app
 ```
