@@ -7,7 +7,8 @@ Three small macOS utilities behind one menu bar icon, in Zig on
 
 The icon's menu has:
 
-- **Keep Awake**: starts or stops `/usr/bin/caffeinate`.
+- **Keep Awake**: starts or stops `/usr/bin/caffeinate`. The icon is a cup
+  while it runs.
   **Keep Awake Options** holds the assertion flags (`-d` display sleep, `-i`
   idle sleep, `-m` disk idle sleep, `-s` system sleep on AC power, `-u` user
   active; with none checked caffeinate prevents idle sleep, as `-i` does) and

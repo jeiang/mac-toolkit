@@ -18,8 +18,10 @@ pub const app_name = "mac-toolkit";
 const MenuItem = nanoui.menu.MenuItem;
 const Item = nanoui.menu.Item;
 
-/// SF Symbols: the toolkit's sliders in the menu bar, whatever the state.
+/// SF Symbols: the toolkit's sliders in the menu bar, or a cup while caffeinate
+/// runs.
 const symbol = "slider.horizontal.3";
+const symbol_awake = "cup.and.saucer.fill";
 const awake_id = "awake";
 const duck_id = "duck";
 const scroll_id = "scroll";
@@ -180,11 +182,12 @@ pub const Menu = struct {
         menu.show_awake();
     }
 
-    /// The Keep Awake check and the tooltip, as caffeinate now is.
+    /// The Keep Awake check, the icon and the tooltip, as caffeinate now is.
     fn show_awake(menu: *Menu) void {
         const on = menu.keeper.running();
         assert(!(on and menu.awake_failed));
         if (menu.tray.?.menuItem(awake_id)) |item| item.setChecked(on);
+        menu.tray.?.setSymbol(if (on) symbol_awake else symbol);
         menu.show_tooltip();
     }
 

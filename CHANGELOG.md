@@ -22,6 +22,7 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
   new Accessibility grant replace the pass that ran twice a second.
 - **Keep Awake** lets the screen sleep unless **Prevent Display Sleep** is
   checked: only `-i` starts checked. Options already chosen are kept.
+- The menu bar icon is a cup while **Keep Awake** is on.
 
 ## [0.1.1] - 2026-11-26
 
