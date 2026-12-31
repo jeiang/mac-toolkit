@@ -312,7 +312,10 @@ test "the table scrolls macOS's distances the other way" {
     // At macOS's default speed, 5/16, a wheel that turned 12 scrolls 37.9375.
     const default = reversed.speeds[5];
     try testing.expectEqual(big(i32, 0x5000), default.speed);
-    try testing.expectEqual([2][4]u8{ big(i32, 12 * one), big(i32, -0x25_f000) }, default.points[3]);
+    try testing.expectEqual(
+        [2][4]u8{ big(i32, 12 * one), big(i32, -0x25_f000) },
+        default.points[3],
+    );
     for (reversed.speeds, as_set.speeds) |away, back| {
         for (away.points, back.points) |there, here| {
             try testing.expectEqual(here[0], there[0]);

@@ -99,7 +99,8 @@ pub const Menu = struct {
                 .id = scroll_id,
                 .kind = .checkbox,
                 .checked = menu.reverser.enabled,
-                .tooltip = "A mouse wheel scrolls the classic way; the trackpad keeps macOS's natural direction",
+                .tooltip = "A mouse wheel scrolls the classic way; the trackpad keeps " ++
+                    "macOS's direction",
                 .click = .of(menu, scroll_clicked),
             },
             .separator,
