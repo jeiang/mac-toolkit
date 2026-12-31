@@ -21,6 +21,23 @@ const nanoui_notices = [_][]const u8{
     "third_party/licenses/Unicode-3.0.txt",
 };
 
+fn add_lint_step(b: *std.Build) void {
+    const paths = [_][]const u8{ "build.zig", "src", "tools" };
+    const lint = b.addExecutable(.{ .name = "lint", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/lint.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    }) });
+    const lint_run = b.addRunArtifact(lint);
+    lint_run.addArgs(&paths);
+    lint_run.setCwd(b.path("."));
+    lint_run.has_side_effects = true;
+    const fmt = b.addFmt(.{ .paths = b.pathList(&paths), .check = true });
+    const step = b.step("lint", "Check formatting and TigerStyle's mechanical rules");
+    step.dependOn(&fmt.step);
+    step.dependOn(&lint_run.step);
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -47,6 +64,8 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = module });
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
+
+    add_lint_step(b);
 }
 
 /// Core Audio's process taps, IOKit's calls for the mouse and Notification
@@ -85,11 +104,17 @@ fn add_app_step(
     exe: *std.Build.Step.Compile,
     nanoui_dep: *std.Build.Dependency,
 ) void {
-    const bundle_exe = b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{
-        .custom = "mac-toolkit.app/Contents/MacOS",
-    } } });
-    const plist = b.addInstallFile(b.path("macos/Info.plist"), "mac-toolkit.app/Contents/Info.plist");
-    const icns = b.addInstallFile(b.path("macos/AppIcon.icns"), "mac-toolkit.app/Contents/Resources/AppIcon.icns");
+    const bundle_exe = b.addInstallArtifact(exe, .{
+        .dest_dir = .{ .override = .{ .custom = "mac-toolkit.app/Contents/MacOS" } },
+    });
+    const plist = b.addInstallFile(
+        b.path("macos/Info.plist"),
+        "mac-toolkit.app/Contents/Info.plist",
+    );
+    const icns = b.addInstallFile(
+        b.path("macos/AppIcon.icns"),
+        "mac-toolkit.app/Contents/Resources/AppIcon.icns",
+    );
     const app = b.step("app", "Build zig-out/mac-toolkit.app");
     app.dependOn(&bundle_exe.step);
     app.dependOn(&plist.step);
